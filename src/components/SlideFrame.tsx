@@ -517,24 +517,54 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       const el = containerRef.current;
       if (!el) return;
       const updateSize = (width: number, height: number) => {
+        if (width <= 0 || height <= 0) return;
         setContainerSize((prev) =>
           Math.abs(prev.width - width) < 0.5 && Math.abs(prev.height - height) < 0.5
             ? prev
             : { width, height }
         );
       };
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        updateSize(rect.width, rect.height);
-      }
+      const measureNow = () => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          updateSize(rect.width, rect.height);
+        }
+      };
+      measureNow();
+      let fsRafId = 0;
+      let fsTimerId: number | null = null;
+      const scheduleRemeasure = () => {
+        if (fsRafId) cancelAnimationFrame(fsRafId);
+        fsRafId = requestAnimationFrame(() => {
+          fsRafId = 0;
+          measureNow();
+        });
+        if (fsTimerId !== null) window.clearTimeout(fsTimerId);
+        fsTimerId = window.setTimeout(() => {
+          fsTimerId = null;
+          measureNow();
+        }, 120);
+      };
       const ro = new ResizeObserver((entries) => {
         for (const entry of entries) {
           const { width, height } = entry.contentRect;
-          updateSize(width, height);
+          if (width > 0 && height > 0) {
+            updateSize(width, height);
+          } else {
+            measureNow();
+          }
         }
       });
       ro.observe(el);
-      return () => ro.disconnect();
+      document.addEventListener('fullscreenchange', scheduleRemeasure);
+      window.addEventListener('resize', scheduleRemeasure);
+      return () => {
+        ro.disconnect();
+        document.removeEventListener('fullscreenchange', scheduleRemeasure);
+        window.removeEventListener('resize', scheduleRemeasure);
+        if (fsRafId) cancelAnimationFrame(fsRafId);
+        if (fsTimerId !== null) window.clearTimeout(fsTimerId);
+      };
     }, []);
 
     // Lazy-mount offscreen thumbnail iframes only when scrolled near viewport

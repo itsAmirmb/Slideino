@@ -220,7 +220,7 @@ export async function exportStandalonePresentationHtml(
       flex: 1; min-height: 0; display: flex; position: relative;
       padding: 12px; gap: 16px;
     }
-    #stage-layout.is-presenter { padding: 18px; }
+    #stage-layout.is-presenter { padding: 14px 16px 64px 16px; gap: 0; overflow: hidden; }
     #stage-column {
       flex: 1; min-width: 0; min-height: 0;
       display: flex; flex-direction: column; gap: 10px;
@@ -281,15 +281,40 @@ export async function exportStandalonePresentationHtml(
       pointer-events: none; opacity: 0; will-change: transform;
     }
 
-    /* Presenter Sidebar */
+    /* Presenter Sidebar & Resizable Split Handles */
     #presenter-sidebar {
-      display: none; width: 340px; max-width: 34vw; flex-shrink: 0;
-      flex-direction: column; gap: 14px; min-height: 0;
+      display: none; width: 340px; max-width: 60vw; flex-shrink: 0;
+      flex-direction: column; gap: 0; min-height: 0; overflow: hidden;
     }
     #stage-layout.is-presenter #presenter-sidebar { display: flex; }
+    #split-sidebar {
+      display: none; width: 14px; flex-shrink: 0; align-items: center;
+      justify-content: center; cursor: col-resize; user-select: none;
+    }
+    #stage-layout.is-presenter #split-sidebar { display: flex; }
+    #split-sidebar .split-grip {
+      width: 4px; height: 48px; border-radius: 9999px; background: rgba(71, 85, 105, 0.85);
+      transition: background 150ms ease;
+    }
+    #split-sidebar:hover .split-grip, #split-sidebar.is-dragging .split-grip { background: #60a5fa; }
+    #split-notes {
+      height: 14px; flex-shrink: 0; display: flex; align-items: center;
+      justify-content: center; cursor: row-resize; user-select: none;
+    }
+    #split-notes .split-grip {
+      height: 4px; width: 48px; border-radius: 9999px; background: rgba(71, 85, 105, 0.85);
+      transition: background 150ms ease;
+    }
+    #split-notes:hover .split-grip, #split-notes.is-dragging .split-grip { background: #60a5fa; }
+    #drag-shield {
+      position: fixed; inset: 0; z-index: 90; display: none; user-select: none;
+    }
+    #drag-shield.is-col { display: block; cursor: col-resize; }
+    #drag-shield.is-row { display: block; cursor: row-resize; }
     @media (max-width: 960px) {
-      #stage-layout.is-presenter { flex-direction: column; overflow-y: auto; }
-      #presenter-sidebar { width: 100%; max-width: 100%; }
+      #stage-layout.is-presenter { flex-direction: column; gap: 12px; overflow-y: auto; padding-bottom: 68px; }
+      #stage-layout.is-presenter #split-sidebar { display: none; }
+      #presenter-sidebar { width: 100% !important; max-width: 100%; overflow: visible; }
     }
     .p-card {
       background: #0f172a; border: 1px solid #1e293b; border-radius: 12px;
@@ -337,15 +362,16 @@ export async function exportStandalonePresentationHtml(
       white-space: nowrap; max-width: 94vw;
     }
     #audience-banner.is-open { display: flex; }
+    .p-next-card { height: 200px; min-height: 110px; flex-shrink: 0; overflow: hidden; }
     .p-next-box {
-      position: relative; width: 100%; aspect-ratio: 16 / 9;
+      position: relative; flex: 1; min-height: 0; width: 100%;
       border-radius: 8px; overflow: hidden; border: 1px solid #1e293b;
       background: #000000; display: flex; align-items: center; justify-content: center;
     }
     #next-frame {
       border: 0; display: block; transform-origin: top left; pointer-events: none;
     }
-    .p-notes-card { flex: 1; min-height: 150px; overflow: hidden; }
+    .p-notes-card { flex: 1; min-height: 110px; overflow: hidden; }
     #notes-body {
       flex: 1; overflow-y: auto; white-space: pre-wrap; line-height: 1.6;
       color: #e2e8f0; font-size: 16px; user-select: text; -webkit-user-select: text;
@@ -527,8 +553,11 @@ export async function exportStandalonePresentationHtml(
         </div>
       </div>
 
+      <div id="drag-shield" aria-hidden="true"></div>
+      <div id="split-sidebar" role="separator" aria-orientation="vertical" aria-label="Resize presenter sidebar" tabindex="0" title="Drag to resize panels (double-click to reset)"><span class="split-grip"></span></div>
+
       <aside id="presenter-sidebar" aria-label="Presenter tools">
-        <div class="p-card" id="p-audience-card">
+        <div class="p-card" id="p-audience-card" style="padding:12px; gap:8px; margin-bottom:10px; flex-shrink:0;">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <div style="display:flex; align-items:center; gap:7px; min-width:0;">
               <span class="p-sync-dot" id="p-sync-dot" aria-hidden="true"></span>
@@ -536,15 +565,12 @@ export async function exportStandalonePresentationHtml(
             </div>
             <button type="button" class="p-btn-sm" id="btn-copy-audience" style="padding:4px 8px; font-size:11px;">Copy Link</button>
           </div>
-          <div style="font-size:11px; color:#94a3b8; line-height:1.5;">
-            Open a clean slide-only Audience Window for your projector (Extended Display) or share only that tab on Zoom/Meet. Slides, blackout, laser &amp; ink sync live.
-          </div>
           <a id="btn-open-audience" class="p-btn-primary" href="?view=audience" target="_blank" rel="noopener noreferrer">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
             <span id="btn-open-audience-text">Open Audience Window</span>
           </a>
         </div>
-        <div class="p-card">
+        <div class="p-card" style="padding:10px 14px; margin-bottom:10px; flex-shrink:0;">
           <div class="p-timer-row">
             <span class="p-timer-val" id="timer-val">00:00</span>
             <div style="display:flex; gap:6px;">
@@ -553,13 +579,14 @@ export async function exportStandalonePresentationHtml(
             </div>
           </div>
         </div>
-        <div class="p-card">
-          <div style="font-size:12px; color:#94a3b8;" id="next-label">Next Slide</div>
+        <div class="p-card p-next-card" id="p-next-card" style="padding:12px; gap:8px;">
+          <div style="font-size:12px; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex-shrink:0;" id="next-label">Next Slide</div>
           <div class="p-next-box" id="next-box">
             <iframe id="next-frame" sandbox="allow-scripts" title="Next slide preview" tabindex="-1"></iframe>
             <div id="next-end" style="display:none; font-size:12px; color:#64748b;">End of presentation</div>
           </div>
         </div>
+        <div id="split-notes" role="separator" aria-orientation="horizontal" aria-label="Resize next slide preview and speaker notes" tabindex="0" title="Drag to resize next slide and notes (double-click to reset)"><span class="split-grip"></span></div>
         <div class="p-card p-notes-card">
           <div style="display:flex; align-items:center; justify-content:space-between;">
             <span style="font-size:12px; font-weight:600; color:#cbd5e1;">Speaker Notes</span>
@@ -2344,10 +2371,90 @@ export async function exportStandalonePresentationHtml(
       else bumpControls(true);
     }, { passive: true });
 
-    window.addEventListener('resize', layout);
+    // ==================== Resizable Presenter Panes ====================
+    var pSidebar = document.getElementById('presenter-sidebar');
+    var pNextCard = document.getElementById('p-next-card');
+    var splitSidebar = document.getElementById('split-sidebar');
+    var splitNotes = document.getElementById('split-notes');
+    var dragShield = document.getElementById('drag-shield');
+    var presenterLayoutKey = 'slideino_standalone_presenter_layout';
+    var pSidebarW = 340;
+    var pNextH = 200;
+    var activeDrag = null;
+
+    function applyPresenterSizes() {
+      if (pSidebar) pSidebar.style.width = pSidebarW + 'px';
+      if (pNextCard) pNextCard.style.height = pNextH + 'px';
+      layout();
+      if (presenterView) layoutNextPreview();
+    }
+    try {
+      var savedLayout = JSON.parse(localStorage.getItem(presenterLayoutKey) || 'null');
+      if (savedLayout) {
+        if (typeof savedLayout.w === 'number' && isFinite(savedLayout.w)) {
+          pSidebarW = Math.max(260, Math.min(720, Math.round(savedLayout.w)));
+        }
+        if (typeof savedLayout.h === 'number' && isFinite(savedLayout.h)) {
+          pNextH = Math.max(110, Math.min(520, Math.round(savedLayout.h)));
+        }
+      }
+    } catch (_) {}
+    applyPresenterSizes();
+
+    function savePresenterSizes() {
+      try { localStorage.setItem(presenterLayoutKey, JSON.stringify({ w: pSidebarW, h: pNextH })); } catch (_) {}
+    }
+    function startSplitDrag(kind, e) {
+      e.preventDefault();
+      activeDrag = {
+        kind: kind,
+        startPos: kind === 'sidebar' ? e.clientX : e.clientY,
+        startSize: kind === 'sidebar' ? pSidebarW : pNextH
+      };
+      if (dragShield) dragShield.className = kind === 'sidebar' ? 'is-col' : 'is-row';
+      if (kind === 'sidebar' && splitSidebar) splitSidebar.classList.add('is-dragging');
+      if (kind === 'notes' && splitNotes) splitNotes.classList.add('is-dragging');
+    }
+    if (splitSidebar) {
+      splitSidebar.addEventListener('pointerdown', function(e) { startSplitDrag('sidebar', e); });
+      splitSidebar.addEventListener('dblclick', function() { pSidebarW = 340; applyPresenterSizes(); savePresenterSizes(); });
+    }
+    if (splitNotes) {
+      splitNotes.addEventListener('pointerdown', function(e) { startSplitDrag('notes', e); });
+      splitNotes.addEventListener('dblclick', function() { pNextH = 200; applyPresenterSizes(); savePresenterSizes(); });
+    }
+    window.addEventListener('pointermove', function(e) {
+      if (!activeDrag) return;
+      if (activeDrag.kind === 'sidebar') {
+        var maxW = Math.min(720, Math.max(300, Math.floor(window.innerWidth * 0.6)));
+        pSidebarW = Math.max(260, Math.min(maxW, Math.round(activeDrag.startSize + (activeDrag.startPos - e.clientX))));
+      } else {
+        var sideH = pSidebar ? pSidebar.clientHeight : window.innerHeight;
+        var maxH = Math.max(180, Math.min(520, Math.floor(sideH * 0.58)));
+        pNextH = Math.max(110, Math.min(maxH, Math.round(activeDrag.startSize + (e.clientY - activeDrag.startPos))));
+      }
+      applyPresenterSizes();
+    });
+    function endSplitDrag() {
+      if (!activeDrag) return;
+      activeDrag = null;
+      if (dragShield) dragShield.className = '';
+      if (splitSidebar) splitSidebar.classList.remove('is-dragging');
+      if (splitNotes) splitNotes.classList.remove('is-dragging');
+      savePresenterSizes();
+    }
+    window.addEventListener('pointerup', endSplitDrag);
+    window.addEventListener('pointercancel', endSplitDrag);
+
+    function relayoutAll() {
+      layout();
+      if (presenterView) layoutNextPreview();
+    }
+    window.addEventListener('resize', relayoutAll);
     document.addEventListener('fullscreenchange', function() {
       if (document.fullscreenElement && isAudienceMode) audienceBanner.classList.remove('is-open');
-      setTimeout(layout, 60);
+      requestAnimationFrame(relayoutAll);
+      setTimeout(relayoutAll, 120);
     });
     bumpControls(true);
     if (!isAudienceMode || hasInitialSlide) {

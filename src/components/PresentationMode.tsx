@@ -67,6 +67,44 @@ function formatTimer(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+const PRESENTER_LAYOUT_KEY = 'slideino:presenter-layout:v1';
+const DEFAULT_SIDEBAR_WIDTH = 360;
+const DEFAULT_NEXT_HEIGHT = 210;
+
+interface PresenterLayoutPrefs {
+  sidebarWidth: number;
+  nextHeight: number;
+}
+
+function readPresenterLayoutPrefs(): PresenterLayoutPrefs {
+  try {
+    const raw = window.localStorage.getItem(PRESENTER_LAYOUT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PresenterLayoutPrefs>;
+      const sw =
+        typeof parsed.sidebarWidth === 'number' && Number.isFinite(parsed.sidebarWidth)
+          ? Math.max(260, Math.min(760, Math.round(parsed.sidebarWidth)))
+          : DEFAULT_SIDEBAR_WIDTH;
+      const nh =
+        typeof parsed.nextHeight === 'number' && Number.isFinite(parsed.nextHeight)
+          ? Math.max(110, Math.min(540, Math.round(parsed.nextHeight)))
+          : DEFAULT_NEXT_HEIGHT;
+      return { sidebarWidth: sw, nextHeight: nh };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return { sidebarWidth: DEFAULT_SIDEBAR_WIDTH, nextHeight: DEFAULT_NEXT_HEIGHT };
+}
+
+function savePresenterLayoutPrefs(prefs: PresenterLayoutPrefs): void {
+  try {
+    window.localStorage.setItem(PRESENTER_LAYOUT_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 /**
  * Isolated timer component so the 1-second tick never re-renders the main PresentationMode stage,
  * SlideFrame, or high-frequency Laser/Drawing canvas.
@@ -82,7 +120,7 @@ const PresenterTimer: React.FC = React.memo(() => {
   }, [timerRunning]);
 
   return (
-    <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-3">
+    <div className="px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-3 shrink-0">
       <div className="flex items-center gap-2.5">
         <Clock className="w-4 h-4 text-slate-400" aria-hidden="true" />
         <span className="font-mono text-2xl font-semibold tabular-nums text-white">
@@ -164,6 +202,16 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const [toolbarHidden, setToolbarHidden] = useState(false);
   const [toolOptionsHidden, setToolOptionsHidden] = useState(false);
   const [noteFontSize, setNoteFontSize] = useState(16);
+  const [initialPresenterPrefs] = useState<PresenterLayoutPrefs>(() => readPresenterLayoutPrefs());
+  const [sidebarWidth, setSidebarWidth] = useState(initialPresenterPrefs.sidebarWidth);
+  const [nextPreviewHeight, setNextPreviewHeight] = useState(initialPresenterPrefs.nextHeight);
+  const [resizingSplit, setResizingSplit] = useState<'sidebar' | 'notes' | null>(null);
+  const presenterSidebarRef = useRef<HTMLDivElement>(null);
+  const splitDragRef = useRef<{ startPos: number; startSize: number }>({ startPos: 0, startSize: 0 });
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const nextPreviewHeightRef = useRef(nextPreviewHeight);
+  nextPreviewHeightRef.current = nextPreviewHeight;
   const [syncedAudienceCount, setSyncedAudienceCount] = useState(0);
   const syncedAudienceCountRef = useRef(0);
   syncedAudienceCountRef.current = syncedAudienceCount;
@@ -322,6 +370,39 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       }
     };
   }, [isAudienceMode]);
+
+  useEffect(() => {
+    if (!resizingSplit) return;
+    const onMove = (e: PointerEvent) => {
+      if (resizingSplit === 'sidebar') {
+        const delta = splitDragRef.current.startPos - e.clientX;
+        const maxW = Math.min(760, Math.max(300, Math.floor(window.innerWidth * 0.6)));
+        const nextW = Math.max(260, Math.min(maxW, Math.round(splitDragRef.current.startSize + delta)));
+        setSidebarWidth(nextW);
+      } else {
+        const delta = e.clientY - splitDragRef.current.startPos;
+        const sidebarH = presenterSidebarRef.current?.clientHeight || window.innerHeight;
+        const maxH = Math.max(180, Math.min(540, Math.floor(sidebarH * 0.58)));
+        const nextH = Math.max(110, Math.min(maxH, Math.round(splitDragRef.current.startSize + delta)));
+        setNextPreviewHeight(nextH);
+      }
+    };
+    const onUp = () => {
+      setResizingSplit(null);
+      savePresenterLayoutPrefs({
+        sidebarWidth: sidebarWidthRef.current,
+        nextHeight: nextPreviewHeightRef.current,
+      });
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [resizingSplit]);
 
   const handleExitPresentation = useCallback(() => {
     if (document.fullscreenElement) {
@@ -832,10 +913,20 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       onMouseMove={handleStageMouseMove}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
-      className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col select-none"
+      className="fixed inset-0 z-50 bg-slate-950 text-slate-100 flex flex-col overflow-hidden select-none"
       role="application"
       aria-label={`Presenting ${deck.title}`}
     >
+      {/* Drag shield so resizing over iframes never drops pointer events */}
+      {resizingSplit && (
+        <div
+          className={`fixed inset-0 z-50 select-none ${
+            resizingSplit === 'sidebar' ? 'cursor-col-resize' : 'cursor-row-resize'
+          }`}
+          aria-hidden="true"
+        />
+      )}
+
       {/* Screen Reader Live Region */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         Slide {currentIndex + 1} of {slides.length}: {currentSlide.title}
@@ -853,7 +944,9 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       <div
         className={
           !isAudienceMode && presenterView
-            ? 'flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 p-5 overflow-y-auto'
+            ? `flex-1 min-h-0 flex flex-col lg:flex-row gap-3 lg:gap-0 p-3 sm:p-4 overflow-y-auto lg:overflow-hidden ${
+                !toolbarHidden ? 'pb-16' : ''
+              }`
             : 'flex-1 min-h-0 relative flex flex-col'
         }
         onClick={() => {
@@ -863,14 +956,14 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
         <div
           className={
             !isAudienceMode && presenterView
-              ? 'lg:col-span-8 flex flex-col gap-3 min-h-[280px] sm:min-h-[340px] h-full'
+              ? 'flex-1 min-w-0 min-h-[260px] sm:min-h-[320px] lg:min-h-0 flex flex-col gap-2'
               : 'flex-1 min-h-0 relative flex items-center justify-center p-2 sm:p-4'
           }
         >
           {!isAudienceMode && presenterView && (
             <div
               key="presenter-stage-header"
-              className="flex items-center justify-between gap-3 text-xs text-slate-400"
+              className="flex items-center justify-between gap-3 text-xs text-slate-400 shrink-0"
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="truncate">Current Slide · {currentSlide.title}</span>
@@ -885,7 +978,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
             key="stage-frame-wrap"
             className={
               !isAudienceMode && presenterView
-                ? 'relative flex-1 min-h-0 w-full rounded-xl overflow-hidden border border-slate-800 bg-slate-950 p-2'
+                ? 'relative flex-1 min-w-0 min-h-[200px] lg:min-h-0 w-full flex flex-col items-center justify-center rounded-xl overflow-hidden border border-slate-800 bg-slate-950 p-2'
                 : 'relative w-full h-full flex items-center justify-center'
             }
           >
@@ -943,6 +1036,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 sharedCss={deck.sharedCss}
                 sharedAssets={deck.sharedAssets}
                 aspectRatio={deck.aspectRatio}
+                className="flex-1 min-w-0 min-h-0"
                 overlay={annotationOverlay}
                 onForwardKey={handleKeyAction}
                 onDisplayedSlideChange={handleDisplayedSlideChange}
@@ -1005,122 +1099,226 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
         </div>
 
         {!isAudienceMode && presenterView && (
-          <div key="presenter-sidebar" className="lg:col-span-4 flex flex-col gap-3.5 min-h-0">
-            {/* Dual-Screen Audience Window Control */}
-            <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  {syncedAudienceCount > 0 ? (
-                    <span
-                      className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
-                      aria-hidden="true"
+          <>
+            {/* Horizontal Drag Handle: Resize Current Slide vs Presenter Sidebar */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize presenter sidebar"
+              aria-valuemin={260}
+              aria-valuemax={760}
+              aria-valuenow={sidebarWidth}
+              tabIndex={0}
+              title="Drag to resize panels (double-click to reset)"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                splitDragRef.current = { startPos: e.clientX, startSize: sidebarWidthRef.current };
+                setResizingSplit('sidebar');
+              }}
+              onDoubleClick={() => {
+                setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+                savePresenterLayoutPrefs({
+                  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+                  nextHeight: nextPreviewHeightRef.current,
+                });
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+                e.preventDefault();
+                const step = e.shiftKey ? 32 : 12;
+                const delta = e.key === 'ArrowLeft' ? step : -step;
+                const maxW = Math.min(760, Math.max(300, Math.floor(window.innerWidth * 0.6)));
+                const nextW = Math.max(260, Math.min(maxW, sidebarWidthRef.current + delta));
+                setSidebarWidth(nextW);
+                savePresenterLayoutPrefs({
+                  sidebarWidth: nextW,
+                  nextHeight: nextPreviewHeightRef.current,
+                });
+              }}
+              className="hidden lg:flex w-3.5 shrink-0 items-center justify-center cursor-col-resize group focus-visible:outline-none"
+            >
+              <div
+                className={`w-1 h-12 rounded-full transition-colors ${
+                  resizingSplit === 'sidebar'
+                    ? 'bg-blue-500'
+                    : 'bg-slate-700/80 group-hover:bg-blue-400/80 group-focus-visible:bg-blue-400'
+                }`}
+              />
+            </div>
+
+            <div
+              ref={presenterSidebarRef}
+              key="presenter-sidebar"
+              style={{ ['--presenter-sidebar-w' as string]: `${sidebarWidth}px` }}
+              className="w-full lg:w-[var(--presenter-sidebar-w)] shrink-0 flex flex-col min-w-0 min-h-0 lg:h-full lg:overflow-hidden"
+            >
+              {/* Compact Top Controls */}
+              <div className="flex flex-col gap-2.5 shrink-0 mb-2.5">
+                {/* Dual-Screen Audience Window Control */}
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {syncedAudienceCount > 0 ? (
+                        <span
+                          className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Monitor className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                      )}
+                      <span className="text-xs font-medium text-slate-200 truncate">
+                        {syncedAudienceCount > 0
+                          ? syncedAudienceCount === 1
+                            ? 'Audience window synced'
+                            : `${syncedAudienceCount} audience windows synced`
+                          : 'Keep notes private'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyAudienceLink}
+                      className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-300 hover:text-white inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                      title="Copy Audience Window link"
+                    >
+                      {copiedAudienceLink ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-400" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy Link</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <a
+                    href={audienceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={persistSyncSnapshot}
+                    className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>
+                      {syncedAudienceCount > 0 ? 'Open Another Audience Window' : 'Open Audience Window'}
+                    </span>
+                  </a>
+                </div>
+
+                {/* Isolated Presenter Timer (zero stage re-renders on 1s tick) */}
+                <PresenterTimer />
+              </div>
+
+              {/* Next Slide Preview (resizable height) */}
+              <div
+                style={{ height: `${nextPreviewHeight}px` }}
+                className="shrink-0 min-h-[110px] p-3 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2 overflow-hidden"
+              >
+                <span className="text-xs text-slate-400 truncate shrink-0">
+                  Next Slide{nextSlide ? ` · ${nextSlide.title}` : ''}
+                </span>
+                <div className="flex-1 min-h-0 w-full rounded-lg overflow-hidden border border-slate-800 bg-black flex items-center justify-center">
+                  {nextSlide ? (
+                    <SlideFrame
+                      slide={nextSlide}
+                      theme={theme}
+                      libraries={deck.libraries}
+                      customResources={deck.customResources}
+                      sharedCss={deck.sharedCss}
+                      sharedAssets={deck.sharedAssets}
+                      aspectRatio={deck.aspectRatio}
+                      className="flex-1 min-w-0 min-h-0"
+                      isThumbnail
                     />
                   ) : (
-                    <Monitor className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                    <div className="w-full h-full flex items-center justify-center text-xs text-slate-500">
+                      End of presentation
+                    </div>
                   )}
-                  <span className="text-xs font-medium text-slate-200 truncate">
-                    {syncedAudienceCount > 0
-                      ? syncedAudienceCount === 1
-                        ? 'Audience window synced'
-                        : `${syncedAudienceCount} audience windows synced`
-                      : 'Keep notes private'}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCopyAudienceLink}
-                  className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-300 hover:text-white inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                  title="Copy Audience Window link"
-                >
-                  {copiedAudienceLink ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copy Link</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Open a clean slide-only Audience Window for your projector (Extended Display) or share only that tab on Zoom/Meet. Slides, blackout, laser &amp; ink sync live.
-              </p>
-              <a
-                href={audienceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={persistSyncSnapshot}
-                className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>
-                  {syncedAudienceCount > 0 ? 'Open Another Audience Window' : 'Open Audience Window'}
-                </span>
-              </a>
-            </div>
-
-            {/* Isolated Presenter Timer (zero stage re-renders on 1s tick) */}
-            <PresenterTimer />
-
-            {/* Next Slide Preview */}
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2">
-              <span className="text-xs text-slate-400">
-                Next Slide{nextSlide ? ` · ${nextSlide.title}` : ''}
-              </span>
-              <div className="aspect-video w-full rounded-lg overflow-hidden border border-slate-800 bg-black">
-                {nextSlide ? (
-                  <SlideFrame
-                    slide={nextSlide}
-                    theme={theme}
-                    libraries={deck.libraries}
-                    customResources={deck.customResources}
-                    sharedCss={deck.sharedCss}
-                    sharedAssets={deck.sharedAssets}
-                    aspectRatio={deck.aspectRatio}
-                    isThumbnail
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-xs text-slate-500">
-                    End of presentation
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Speaker Notes */}
-            <div className="flex-1 min-h-[160px] p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-3 overflow-hidden">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-300">Speaker Notes</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setNoteFontSize((s) => Math.max(12, s - 2))}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
-                    aria-label="Decrease notes font size"
-                  >
-                    A-
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setNoteFontSize((s) => Math.min(28, s + 2))}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
-                    aria-label="Increase notes font size"
-                  >
-                    A+
-                  </button>
                 </div>
               </div>
+
+              {/* Vertical Drag Handle: Resize Next Slide Preview vs Speaker Notes */}
               <div
-                className="flex-1 overflow-y-auto text-slate-200 leading-relaxed whitespace-pre-wrap select-text"
-                style={{ fontSize: `${noteFontSize}px` }}
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize next slide preview and speaker notes"
+                aria-valuemin={110}
+                aria-valuemax={540}
+                aria-valuenow={nextPreviewHeight}
+                tabIndex={0}
+                title="Drag to resize next slide and notes (double-click to reset)"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  splitDragRef.current = { startPos: e.clientY, startSize: nextPreviewHeightRef.current };
+                  setResizingSplit('notes');
+                }}
+                onDoubleClick={() => {
+                  setNextPreviewHeight(DEFAULT_NEXT_HEIGHT);
+                  savePresenterLayoutPrefs({
+                    sidebarWidth: sidebarWidthRef.current,
+                    nextHeight: DEFAULT_NEXT_HEIGHT,
+                  });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+                  e.preventDefault();
+                  const step = e.shiftKey ? 24 : 10;
+                  const delta = e.key === 'ArrowDown' ? step : -step;
+                  const sidebarH = presenterSidebarRef.current?.clientHeight || window.innerHeight;
+                  const maxH = Math.max(180, Math.min(540, Math.floor(sidebarH * 0.58)));
+                  const nextH = Math.max(110, Math.min(maxH, nextPreviewHeightRef.current + delta));
+                  setNextPreviewHeight(nextH);
+                  savePresenterLayoutPrefs({
+                    sidebarWidth: sidebarWidthRef.current,
+                    nextHeight: nextH,
+                  });
+                }}
+                className="h-3.5 shrink-0 flex items-center justify-center cursor-row-resize group focus-visible:outline-none"
               >
-                {currentSlide.notes?.trim() || 'No speaker notes for this slide.'}
+                <div
+                  className={`h-1 w-12 rounded-full transition-colors ${
+                    resizingSplit === 'notes'
+                      ? 'bg-blue-500'
+                      : 'bg-slate-700/80 group-hover:bg-blue-400/80 group-focus-visible:bg-blue-400'
+                  }`}
+                />
+              </div>
+
+              {/* Speaker Notes */}
+              <div className="flex-1 min-h-[110px] p-3.5 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2.5 overflow-hidden">
+                <div className="flex items-center justify-between shrink-0">
+                  <span className="text-xs font-medium text-slate-300">Speaker Notes</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setNoteFontSize((s) => Math.max(12, s - 2))}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+                      aria-label="Decrease notes font size"
+                    >
+                      A-
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNoteFontSize((s) => Math.min(28, s + 2))}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+                      aria-label="Increase notes font size"
+                    >
+                      A+
+                    </button>
+                  </div>
+                </div>
+                <div
+                  className="flex-1 min-h-0 overflow-y-auto text-slate-200 leading-relaxed whitespace-pre-wrap select-text"
+                  style={{ fontSize: `${noteFontSize}px` }}
+                >
+                  {currentSlide.notes?.trim() || 'No speaker notes for this slide.'}
+                </div>
               </div>
             </div>
-          </div>
+          </>
         )}
       </div>
 
