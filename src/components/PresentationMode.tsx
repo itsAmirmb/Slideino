@@ -137,6 +137,8 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const [toolOptionsHidden, setToolOptionsHidden] = useState(false);
   const [noteFontSize, setNoteFontSize] = useState(16);
   const [syncedAudienceCount, setSyncedAudienceCount] = useState(0);
+  const syncedAudienceCountRef = useRef(0);
+  syncedAudienceCountRef.current = syncedAudienceCount;
   const [syncedPresenterCount, setSyncedPresenterCount] = useState(0);
   const [copiedAudienceLink, setCopiedAudienceLink] = useState(false);
   const [showAudienceBanner, setShowAudienceBanner] = useState(isAudienceMode);
@@ -444,6 +446,8 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   }, [effectiveSyncId, viewRole, slides.length, isAudienceMode]);
 
   const handleLaserMove = useCallback((event: LaserMoveEvent) => {
+    // Avoid allocating/posting high-frequency BroadcastChannel messages when no Audience Window is connected
+    if (syncedAudienceCountRef.current === 0) return;
     syncBridgeRef.current?.send({
       type: 'laser',
       laser: {
@@ -989,10 +993,10 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
             bumpControls(true);
           }
         }}
-        className={`fixed bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 max-w-[96vw] transition-[opacity,transform] duration-200 ${
+        className={`fixed bottom-3 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 max-w-[96vw] transition-[opacity,transform,visibility] duration-200 ${
           !toolbarHidden && (controlsVisible || presenterView)
-            ? 'opacity-100 translate-y-0'
-            : 'opacity-0 translate-y-2 pointer-events-none'
+            ? 'opacity-100 translate-y-0 visible'
+            : 'opacity-0 translate-y-2 invisible pointer-events-none'
         }`}
       >
         {/* 1. Separate Compact Laser Color Bar (collapsible without turning off Laser) */}

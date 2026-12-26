@@ -58,6 +58,13 @@ interface LaserStroke {
   points: NormalizedPoint[];
   color: string;
   releasedAt: number | null; // null while pointer is held down (stays 100% solid)
+  path: Path2D | null;
+  dirty: boolean;
+  // Normalized bounding box [0..1] for dirty-rect clearing
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
 }
 
 export interface RemoteLaserHandle {
@@ -269,8 +276,15 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
   const laserDotRef = useRef<HTMLDivElement>(null);
   const eraserCursorRef = useRef<HTMLDivElement>(null);
 
+  // Cached 2D contexts & offscreen static layer so live drawing never re-strokes old ink
+  const drawCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const laserCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const committedCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+
   const rectRef = useRef({ left: 0, top: 0, width: 0, height: 0 });
-  const sizeRef = useRef({ width: 0, height: 0, dpr: 1 });
+  const sizeRef = useRef({ width: 0, height: 0, dpr: 1, laserDpr: 1 });
+  const lastLaserDirtyRectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const activeStrokeRef = useRef<AnnotationStroke | null>(null);
   const isErasingRef = useRef(false);
 
@@ -289,6 +303,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
   const activeLaserStrokeRef = useRef<LaserStroke | null>(null);
   const remoteActiveLaserStrokeRef = useRef<LaserStroke | null>(null);
   const laserRafRef = useRef<number | null>(null);
+  const drawRafRef = useRef<number | null>(null);
 
   const refreshRect = useCallback(() => {
     const el = containerRef.current;
@@ -297,103 +312,164 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
     rectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
   }, []);
 
+  const getLowLatencyContext = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
+    try {
+      const ctx = canvas.getContext('2d', {
+        alpha: true,
+        desynchronized: true,
+      } as CanvasRenderingContext2DSettings);
+      if (ctx) return ctx;
+    } catch {
+      // Fallback for browsers rejecting desynchronized option
+    }
+    return canvas.getContext('2d');
+  };
+
+  const renderCommittedLayer = useCallback(() => {
+    const committed = committedCanvasRef.current;
+    const { width, height, dpr } = sizeRef.current;
+    if (!committed || width <= 0 || height <= 0) return;
+    const cctx = committedCtxRef.current || committed.getContext('2d');
+    if (!cctx) return;
+    committedCtxRef.current = cctx;
+
+    cctx.save();
+    cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cctx.clearRect(0, 0, width, height);
+    const list = annotationsRef.current;
+    for (let i = 0; i < list.length; i++) {
+      drawStrokeOnCanvas(cctx, list[i], width, height);
+    }
+    cctx.restore();
+  }, []);
+
   const renderDrawCanvas = useCallback(() => {
+    drawRafRef.current = null;
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = drawCtxRef.current || getLowLatencyContext(canvas);
     if (!ctx) return;
+    drawCtxRef.current = ctx;
     const { width, height, dpr } = sizeRef.current;
     if (width <= 0 || height <= 0) return;
 
     ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    const list = annotationsRef.current;
-    for (let i = 0; i < list.length; i++) {
-      drawStrokeOnCanvas(ctx, list[i], width, height);
+    const committed = committedCanvasRef.current;
+    if (committed && committed.width > 0 && committed.height > 0) {
+      ctx.drawImage(committed, 0, 0);
+    } else {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const list = annotationsRef.current;
+      for (let i = 0; i < list.length; i++) {
+        drawStrokeOnCanvas(ctx, list[i], width, height);
+      }
     }
+
     if (activeStrokeRef.current) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       drawStrokeOnCanvas(ctx, activeStrokeRef.current, width, height);
     }
 
     ctx.restore();
   }, []);
 
+  const scheduleDrawRender = useCallback(() => {
+    if (drawRafRef.current === null) {
+      drawRafRef.current = requestAnimationFrame(renderDrawCanvas);
+    }
+  }, [renderDrawCanvas]);
+
   const clearLaserCanvas = useCallback(() => {
     if (laserRafRef.current !== null) {
       cancelAnimationFrame(laserRafRef.current);
       laserRafRef.current = null;
     }
+    if (drawRafRef.current !== null) {
+      cancelAnimationFrame(drawRafRef.current);
+      drawRafRef.current = null;
+    }
     laserStrokesRef.current = [];
     activeLaserStrokeRef.current = null;
     remoteActiveLaserStrokeRef.current = null;
+    lastLaserDirtyRectRef.current = null;
     const canvas = laserCanvasRef.current;
     if (canvas) {
-      const ctx = canvas.getContext('2d');
+      const ctx = laserCtxRef.current || getLowLatencyContext(canvas);
       if (ctx) {
+        laserCtxRef.current = ctx;
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
       }
     }
   }, []);
 
-  const drawLaserStrokePath = (
-    ctx: CanvasRenderingContext2D,
+  const createLaserStroke = (norm: NormalizedPoint, colorHex: string): LaserStroke => ({
+    points: [norm],
+    color: colorHex,
+    releasedAt: null,
+    path: null,
+    dirty: true,
+    minX: norm.x,
+    minY: norm.y,
+    maxX: norm.x,
+    maxY: norm.y,
+  });
+
+  const buildLaserStrokePath2D = (
     pts: NormalizedPoint[],
     width: number,
     height: number
-  ) => {
-    ctx.beginPath();
+  ): Path2D => {
+    const path = new Path2D();
     if (pts.length === 1) {
-      ctx.moveTo(pts[0].x * width, pts[0].y * height);
-      ctx.lineTo(pts[0].x * width + 0.1, pts[0].y * height + 0.1);
-      return;
+      const x = pts[0].x * width;
+      const y = pts[0].y * height;
+      path.moveTo(x, y);
+      path.lineTo(x + 0.1, y + 0.1);
+      return path;
     }
-    ctx.moveTo(pts[0].x * width, pts[0].y * height);
+    path.moveTo(pts[0].x * width, pts[0].y * height);
     for (let i = 1; i < pts.length - 1; i++) {
       const cx = pts[i].x * width;
       const cy = pts[i].y * height;
       const nx = (pts[i].x + pts[i + 1].x) * 0.5 * width;
       const ny = (pts[i].y + pts[i + 1].y) * 0.5 * height;
-      ctx.quadraticCurveTo(cx, cy, nx, ny);
+      path.quadraticCurveTo(cx, cy, nx, ny);
     }
     const last = pts[pts.length - 1];
-    ctx.lineTo(last.x * width, last.y * height);
+    path.lineTo(last.x * width, last.y * height);
+    return path;
   };
 
   const renderLaserCanvas = useCallback(() => {
+    laserRafRef.current = null;
     const canvas = laserCanvasRef.current;
-    if (!canvas) {
-      laserRafRef.current = null;
-      return;
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      laserRafRef.current = null;
-      return;
-    }
+    if (!canvas) return;
+    const ctx = laserCtxRef.current || getLowLatencyContext(canvas);
+    if (!ctx) return;
+    laserCtxRef.current = ctx;
 
-    const { width, height, dpr } = sizeRef.current;
-    if (width <= 0 || height <= 0) {
-      laserRafRef.current = null;
-      return;
-    }
+    const { width, height, laserDpr } = sizeRef.current;
+    if (width <= 0 || height <= 0) return;
 
     const now = performance.now();
     const strokes = laserStrokesRef.current;
     const scale = Math.max(0.65, width / 1280);
+    const haloWidth = Math.max(8, 14 * scale);
+    const pad = Math.ceil(haloWidth * 0.65 + 4);
     let hasFadingStroke = false;
 
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
+    // Compute union dirty rect covering all active strokes (in CSS px)
+    let curMinX = Infinity;
+    let curMinY = Infinity;
+    let curMaxX = -Infinity;
+    let curMaxY = -Infinity;
 
     for (let i = strokes.length - 1; i >= 0; i--) {
       const s = strokes[i];
-      let alpha = 1;
       if (s.releasedAt !== null) {
         const elapsed = now - s.releasedAt;
         if (elapsed >= LASER_HOLD_AFTER_RELEASE_MS + LASER_FADE_DURATION_MS) {
@@ -401,35 +477,99 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
           continue;
         }
         hasFadingStroke = true;
+      }
+      if (s.points.length === 0) continue;
+      if (s.minX * width < curMinX) curMinX = s.minX * width;
+      if (s.minY * height < curMinY) curMinY = s.minY * height;
+      if (s.maxX * width > curMaxX) curMaxX = s.maxX * width;
+      if (s.maxY * height > curMaxY) curMaxY = s.maxY * height;
+    }
+
+    const nextDirty =
+      curMinX !== Infinity
+        ? {
+            x: Math.max(0, Math.floor(curMinX - pad)),
+            y: Math.max(0, Math.floor(curMinY - pad)),
+            w: Math.min(width, Math.ceil(curMaxX + pad)) - Math.max(0, Math.floor(curMinX - pad)),
+            h: Math.min(height, Math.ceil(curMaxY + pad)) - Math.max(0, Math.floor(curMinY - pad)),
+          }
+        : null;
+
+    const prevDirty = lastLaserDirtyRectRef.current;
+    if (!prevDirty && !nextDirty) {
+      return;
+    }
+
+    // Clear only the union of previous and next stroke bounds instead of the entire viewport
+    let clearX = 0;
+    let clearY = 0;
+    let clearW = width;
+    let clearH = height;
+    if (prevDirty && nextDirty) {
+      clearX = Math.min(prevDirty.x, nextDirty.x);
+      clearY = Math.min(prevDirty.y, nextDirty.y);
+      const r = Math.max(prevDirty.x + prevDirty.w, nextDirty.x + nextDirty.w);
+      const b = Math.max(prevDirty.y + prevDirty.h, nextDirty.y + nextDirty.h);
+      clearW = Math.min(width, r) - clearX;
+      clearH = Math.min(height, b) - clearY;
+    } else {
+      const target = (prevDirty || nextDirty)!;
+      clearX = target.x;
+      clearY = target.y;
+      clearW = target.w;
+      clearH = target.h;
+    }
+    lastLaserDirtyRectRef.current = nextDirty;
+
+    ctx.save();
+    ctx.setTransform(laserDpr, 0, 0, laserDpr, 0, 0);
+    if (clearW > 0 && clearH > 0) {
+      ctx.clearRect(clearX, clearY, clearW, clearH);
+    }
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const bodyWidth = Math.max(3.5, 5.8 * scale);
+    const coreWidth = Math.max(1.4, 2.1 * scale);
+
+    for (let i = 0; i < strokes.length; i++) {
+      const s = strokes[i];
+      if (s.points.length === 0) continue;
+
+      let alpha = 1;
+      if (s.releasedAt !== null) {
+        const elapsed = now - s.releasedAt;
         if (elapsed > LASER_HOLD_AFTER_RELEASE_MS) {
           const t = (elapsed - LASER_HOLD_AFTER_RELEASE_MS) / LASER_FADE_DURATION_MS;
-          const eased = 1 - t;
+          const eased = 1 - Math.min(1, t);
           alpha = eased * eased;
         }
       }
+      if (alpha <= 0.005) continue;
 
-      if (s.points.length === 0 || alpha <= 0.005) continue;
+      // Build Path2D only when stroke points changed (zero rebuild during fade-out!)
+      if (!s.path || s.dirty) {
+        s.path = buildLaserStrokePath2D(s.points, width, height);
+        s.dirty = false;
+      }
 
       // 1. Soft outer neon halo
-      drawLaserStrokePath(ctx, s.points, width, height);
       ctx.strokeStyle = s.color;
       ctx.globalAlpha = alpha * 0.28;
-      ctx.lineWidth = Math.max(8, 15 * scale);
-      ctx.stroke();
+      ctx.lineWidth = haloWidth;
+      ctx.stroke(s.path);
 
       // 2. Crisp vivid laser body
-      drawLaserStrokePath(ctx, s.points, width, height);
       ctx.strokeStyle = s.color;
       ctx.globalAlpha = alpha * 0.92;
-      ctx.lineWidth = Math.max(3.5, 6 * scale);
-      ctx.stroke();
+      ctx.lineWidth = bodyWidth;
+      ctx.stroke(s.path);
 
-      // 3. Bright luminous core (classic PowerPoint / keynote laser look)
-      drawLaserStrokePath(ctx, s.points, width, height);
+      // 3. Bright luminous core
       ctx.strokeStyle = '#ffffff';
       ctx.globalAlpha = alpha * 0.85;
-      ctx.lineWidth = Math.max(1.4, 2.2 * scale);
-      ctx.stroke();
+      ctx.lineWidth = coreWidth;
+      ctx.stroke(s.path);
     }
 
     ctx.restore();
@@ -437,8 +577,6 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
     // Only keep rAF spinning while at least one released stroke is waiting/fading (0% idle CPU while held still)
     if (hasFadingStroke) {
       laserRafRef.current = requestAnimationFrame(renderLaserCanvas);
-    } else {
-      laserRafRef.current = null;
     }
   }, []);
 
@@ -455,19 +593,41 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
 
     const syncCanvasSizes = (width: number, height: number) => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      sizeRef.current = { width, height, dpr };
+      // Soft glowing laser ink looks identical at 1.5x DPR with ~44% fewer pixels rasterized on Retina
+      const laserDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      sizeRef.current = { width, height, dpr, laserDpr };
+      lastLaserDirtyRectRef.current = null;
       refreshRect();
 
       const drawCanvas = drawCanvasRef.current;
       if (drawCanvas) {
         drawCanvas.width = Math.max(1, Math.round(width * dpr));
         drawCanvas.height = Math.max(1, Math.round(height * dpr));
+        drawCtxRef.current = getLowLatencyContext(drawCanvas);
       }
+
+      if (!committedCanvasRef.current && typeof document !== 'undefined') {
+        committedCanvasRef.current = document.createElement('canvas');
+      }
+      if (committedCanvasRef.current) {
+        committedCanvasRef.current.width = Math.max(1, Math.round(width * dpr));
+        committedCanvasRef.current.height = Math.max(1, Math.round(height * dpr));
+        committedCtxRef.current = committedCanvasRef.current.getContext('2d');
+      }
+
       const laserCanvas = laserCanvasRef.current;
       if (laserCanvas) {
-        laserCanvas.width = Math.max(1, Math.round(width * dpr));
-        laserCanvas.height = Math.max(1, Math.round(height * dpr));
+        laserCanvas.width = Math.max(1, Math.round(width * laserDpr));
+        laserCanvas.height = Math.max(1, Math.round(height * laserDpr));
+        laserCtxRef.current = getLowLatencyContext(laserCanvas);
       }
+
+      // Invalidate cached Path2D geometry on resize
+      for (let i = 0; i < laserStrokesRef.current.length; i++) {
+        laserStrokesRef.current[i].dirty = true;
+      }
+
+      renderCommittedLayer();
       renderDrawCanvas();
       renderLaserCanvas();
     };
@@ -488,24 +648,28 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       window.removeEventListener('resize', refreshRect);
       window.removeEventListener('scroll', refreshRect, true);
     };
-  }, [renderDrawCanvas, renderLaserCanvas, refreshRect]);
+  }, [renderCommittedLayer, renderDrawCanvas, renderLaserCanvas, refreshRect]);
 
   useEffect(() => {
+    renderCommittedLayer();
     renderDrawCanvas();
-  }, [annotations, renderDrawCanvas]);
+  }, [annotations, renderCommittedLayer, renderDrawCanvas]);
 
   // Clear ephemeral laser ink cleanly whenever the active slide changes
   useEffect(() => {
     clearLaserCanvas();
   }, [slideId, clearLaserCanvas]);
 
+  const applyLaserDotStyle = useCallback((colorHex: string) => {
+    if (!laserDotRef.current) return;
+    // Pure radial-gradient quad (no CSS box-shadow) keeps pointer movement 100% GPU-composited over iframes
+    laserDotRef.current.style.background = `radial-gradient(circle, #ffffff 0%, #ffffff 13%, ${colorHex} 24%, ${colorHex}88 42%, ${colorHex}26 66%, transparent 74%)`;
+  }, []);
+
   useEffect(() => {
     activeLaserColorRef.current = laserColor;
-    if (laserDotRef.current) {
-      laserDotRef.current.style.background = `radial-gradient(circle, #ffffff 0%, #ffffff 32%, ${laserColor} 58%, transparent 100%)`;
-      laserDotRef.current.style.boxShadow = `0 0 14px 4px ${laserColor}, 0 0 28px 8px ${laserColor}66`;
-    }
-  }, [laserColor]);
+    applyLaserDotStyle(laserColor);
+  }, [laserColor, applyLaserDotStyle]);
 
   useEffect(() => {
     if (tool !== 'laser') {
@@ -549,13 +713,23 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       const last = stroke.points[stroke.points.length - 1];
       if (!last) {
         stroke.points.push(norm);
+        stroke.minX = norm.x;
+        stroke.minY = norm.y;
+        stroke.maxX = norm.x;
+        stroke.maxY = norm.y;
+        stroke.dirty = true;
         return true;
       }
       const dx = (norm.x - last.x) * (width || 1280);
       const dy = (norm.y - last.y) * (height || 720);
-      if (Math.hypot(dx, dy) >= 2) {
+      if (dx * dx + dy * dy >= 4) {
         if (stroke.points.length < LASER_MAX_POINTS_PER_STROKE) {
           stroke.points.push(norm);
+          if (norm.x < stroke.minX) stroke.minX = norm.x;
+          if (norm.y < stroke.minY) stroke.minY = norm.y;
+          if (norm.x > stroke.maxX) stroke.maxX = norm.x;
+          if (norm.y > stroke.maxY) stroke.maxY = norm.y;
+          stroke.dirty = true;
         }
         return true;
       }
@@ -574,13 +748,12 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       }
       if (overrideColor && overrideColor !== activeLaserColorRef.current) {
         activeLaserColorRef.current = overrideColor;
-        dot.style.background = `radial-gradient(circle, #ffffff 0%, #ffffff 32%, ${overrideColor} 58%, transparent 100%)`;
-        dot.style.boxShadow = `0 0 14px 4px ${overrideColor}, 0 0 28px 8px ${overrideColor}66`;
+        applyLaserDotStyle(overrideColor);
       }
       dot.style.opacity = '1';
-      dot.style.transform = `translate3d(${px}px, ${py}px, 0) scale(${pressed ? 1.18 : 1})`;
+      dot.style.transform = `translate3d(${px}px, ${py}px, 0) scale(${pressed ? 1.15 : 1})`;
     },
-    []
+    [applyLaserDotStyle]
   );
 
   // Expose zero-rerender imperative API so Audience Window mirrors exact click-hold-fade laser ink at 60fps
@@ -612,34 +785,25 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
           if (remoteActiveLaserStrokeRef.current) {
             remoteActiveLaserStrokeRef.current.releasedAt = performance.now();
           }
-          const nextStroke: LaserStroke = {
-            points: [norm],
-            color: event.color || laserColorRef.current,
-            releasedAt: null,
-          };
+          const nextStroke = createLaserStroke(norm, event.color || laserColorRef.current);
           remoteActiveLaserStrokeRef.current = nextStroke;
           laserStrokesRef.current.push(nextStroke);
-          renderLaserCanvas();
+          ensureLaserLoop();
         } else if (event.phase === 'draw') {
           let stroke = remoteActiveLaserStrokeRef.current;
           if (!stroke) {
-            stroke = {
-              points: [norm],
-              color: event.color || laserColorRef.current,
-              releasedAt: null,
-            };
+            stroke = createLaserStroke(norm, event.color || laserColorRef.current);
             remoteActiveLaserStrokeRef.current = stroke;
             laserStrokesRef.current.push(stroke);
-            renderLaserCanvas();
+            ensureLaserLoop();
           } else if (appendPointToLaserStroke(stroke, norm)) {
-            renderLaserCanvas();
+            ensureLaserLoop();
           }
         } else if (event.phase === 'end') {
           if (remoteActiveLaserStrokeRef.current) {
             appendPointToLaserStroke(remoteActiveLaserStrokeRef.current, norm);
             remoteActiveLaserStrokeRef.current.releasedAt = performance.now();
             remoteActiveLaserStrokeRef.current = null;
-            renderLaserCanvas();
             ensureLaserLoop();
           }
         }
@@ -719,15 +883,11 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       e.preventDefault();
       e.stopPropagation();
       e.currentTarget.setPointerCapture?.(e.pointerId);
-      const nextLaserStroke: LaserStroke = {
-        points: [pos.norm],
-        color: laserColorRef.current,
-        releasedAt: null,
-      };
+      const nextLaserStroke = createLaserStroke(pos.norm, laserColorRef.current);
       activeLaserStrokeRef.current = nextLaserStroke;
       laserStrokesRef.current.push(nextLaserStroke);
       updateLaserDot(pos.px, pos.py, true, laserColorRef.current, true);
-      renderLaserCanvas();
+      ensureLaserLoop();
       emitLaserMove(pos.norm.x, pos.norm.y, true, 'start');
       return;
     }
@@ -777,7 +937,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
         }
         if (lastPos) {
           updateLaserDot(lastPos.px, lastPos.py, true, laserColorRef.current, true);
-          if (mutated) renderLaserCanvas();
+          if (mutated) ensureLaserLoop();
           emitLaserMove(lastPos.norm.x, lastPos.norm.y, true, 'draw');
         }
       } else {
@@ -786,7 +946,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
           if (activeLaser) {
             updateLaserDot(pos.px, pos.py, true, laserColorRef.current, true);
             if (appendPointToLaserStroke(activeLaser, pos.norm)) {
-              renderLaserCanvas();
+              ensureLaserLoop();
             }
             emitLaserMove(pos.norm.x, pos.norm.y, true, 'draw');
           } else {
@@ -816,9 +976,9 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       const last = active.points[active.points.length - 1];
       const dx = (pos.norm.x - last.x) * sizeRef.current.width;
       const dy = (pos.norm.y - last.y) * sizeRef.current.height;
-      if (Math.hypot(dx, dy) >= 2) {
+      if (dx * dx + dy * dy >= 4) {
         active.points.push(pos.norm);
-        renderDrawCanvas();
+        scheduleDrawRender();
       }
     } else if (active.tool === 'arrow') {
       let endPt = pos.norm;
@@ -834,7 +994,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
         };
       }
       active.points = [active.points[0], endPt];
-      renderDrawCanvas();
+      scheduleDrawRender();
     } else if (active.tool === 'rect') {
       let endPt = pos.norm;
       if (e.shiftKey && sizeRef.current.width > 0 && sizeRef.current.height > 0) {
@@ -854,7 +1014,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
         };
       }
       active.points = [active.points[0], endPt];
-      renderDrawCanvas();
+      scheduleDrawRender();
     }
   };
 
@@ -883,7 +1043,6 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
         }
         activeLaser.releasedAt = performance.now();
         activeLaserStrokeRef.current = null;
-        renderLaserCanvas();
         ensureLaserLoop();
       }
       if (e && e.pointerType !== 'mouse') {
@@ -956,18 +1115,19 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
         className="absolute inset-0 w-full h-full block pointer-events-none"
       />
 
-      {/* Glowing Laser Pointer Dot */}
+      {/* Glowing Laser Pointer Dot (pure radial-gradient quad — zero box-shadow repaint cost) */}
       <div
         ref={laserDotRef}
-        className="absolute top-0 left-0 rounded-full pointer-events-none will-change-transform"
+        className="absolute top-0 left-0 rounded-full pointer-events-none"
         style={{
           opacity: 0,
-          width: '18px',
-          height: '18px',
-          marginLeft: '-9px',
-          marginTop: '-9px',
-          background: `radial-gradient(circle, #ffffff 0%, #ffffff 32%, ${laserColor} 58%, transparent 100%)`,
-          boxShadow: `0 0 14px 4px ${laserColor}, 0 0 28px 8px ${laserColor}66`,
+          width: '44px',
+          height: '44px',
+          marginLeft: '-22px',
+          marginTop: '-22px',
+          willChange: 'transform, opacity',
+          contain: 'layout style paint',
+          background: `radial-gradient(circle, #ffffff 0%, #ffffff 13%, ${laserColor} 24%, ${laserColor}88 42%, ${laserColor}26 66%, transparent 74%)`,
         }}
       />
 

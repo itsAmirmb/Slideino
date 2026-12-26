@@ -109,6 +109,69 @@ const SINGLE_READY_FALLBACK_MS = 3500;
 const RETIRING_HOLD_MS = 160;
 const PRELOAD_IDLE_DELAY_MS = 85;
 
+// Cap concurrent thumbnail iframe mounts so heavy opaque-origin decks don't freeze the main thread
+const MAX_CONCURRENT_THUMB_MOUNTS = 2;
+const THUMB_MOUNT_GAP_MS = 24;
+const THUMB_SLOT_SAFETY_MS = 900;
+let activeThumbMounts = 0;
+let thumbPumpTimer: number | null = null;
+const thumbMountQueue: Array<() => void> = [];
+
+function pumpThumbMountQueue(): void {
+  if (thumbPumpTimer !== null) return;
+  while (activeThumbMounts < MAX_CONCURRENT_THUMB_MOUNTS && thumbMountQueue.length > 0) {
+    const startNext = thumbMountQueue.shift();
+    if (!startNext) break;
+    activeThumbMounts += 1;
+    startNext();
+  }
+}
+
+function scheduleThumbPump(): void {
+  if (thumbMountQueue.length === 0 || thumbPumpTimer !== null) return;
+  thumbPumpTimer = window.setTimeout(() => {
+    thumbPumpTimer = null;
+    pumpThumbMountQueue();
+  }, THUMB_MOUNT_GAP_MS);
+}
+
+function acquireThumbMountSlot(onGrant: () => void): () => void {
+  let granted = false;
+  let released = false;
+  let safetyTimer: number | null = null;
+
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (safetyTimer !== null) {
+      window.clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+    if (granted) {
+      activeThumbMounts = Math.max(0, activeThumbMounts - 1);
+      scheduleThumbPump();
+    } else {
+      const idx = thumbMountQueue.indexOf(entry);
+      if (idx !== -1) thumbMountQueue.splice(idx, 1);
+    }
+  };
+
+  const entry = () => {
+    if (released) {
+      activeThumbMounts = Math.max(0, activeThumbMounts - 1);
+      scheduleThumbPump();
+      return;
+    }
+    granted = true;
+    safetyTimer = window.setTimeout(release, THUMB_SLOT_SAFETY_MS);
+    onGrant();
+  };
+
+  thumbMountQueue.push(entry);
+  pumpThumbMountQueue();
+  return release;
+}
+
 function hashText(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
@@ -380,6 +443,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
     const [readySingleSrcDoc, setReadySingleSrcDoc] = useState<string>('');
     const singleSrcDocRef = useRef<string>('');
     const singleFallbackTimerRef = useRef<number | null>(null);
+    const thumbMountReleaseRef = useRef<(() => void) | null>(null);
 
     const sendSlotLifecycle = useCallback(
       (idx: SlotIndex, type: 'slide-activate' | 'slide-deactivate') => {
@@ -484,26 +548,60 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
             io.disconnect();
           }
         },
-        { rootMargin: '240px' }
+        { rootMargin: '96px' }
       );
       io.observe(el);
       return () => io.disconnect();
     }, [isThumbnail, inViewport]);
 
-    // Yield thumbnail iframe mounting until the main stage has had priority to paint
+    // Stagger thumbnail iframe mounting (max 2 concurrent) so main stage & laser stay responsive
     useEffect(() => {
       if (!isThumbnail || !inViewport || idleReady) return;
+      let cancelled = false;
+      let committed = false;
+      let idleId: number | null = null;
+      let timerId: number | null = null;
       const win = window as Window & {
         requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
         cancelIdleCallback?: (id: number) => void;
       };
-      if (typeof win.requestIdleCallback === 'function') {
-        const id = win.requestIdleCallback(() => setIdleReady(true), { timeout: 220 });
-        return () => win.cancelIdleCallback?.(id);
-      }
-      const timerId = window.setTimeout(() => setIdleReady(true), 60);
-      return () => window.clearTimeout(timerId);
+      const release = acquireThumbMountSlot(() => {
+        if (cancelled) {
+          release();
+          return;
+        }
+        const commitMount = () => {
+          if (cancelled) return;
+          committed = true;
+          setIdleReady(true);
+        };
+        if (typeof win.requestIdleCallback === 'function') {
+          idleId = win.requestIdleCallback(commitMount, { timeout: 140 });
+        } else {
+          timerId = window.setTimeout(commitMount, 16);
+        }
+      });
+      thumbMountReleaseRef.current = release;
+      return () => {
+        cancelled = true;
+        if (idleId !== null) win.cancelIdleCallback?.(idleId);
+        if (timerId !== null) window.clearTimeout(timerId);
+        if (!committed) {
+          release();
+          if (thumbMountReleaseRef.current === release) {
+            thumbMountReleaseRef.current = null;
+          }
+        }
+      };
     }, [isThumbnail, inViewport, idleReady]);
+
+    // Ensure any held thumbnail mount slot is released on unmount
+    useEffect(() => {
+      return () => {
+        thumbMountReleaseRef.current?.();
+        thumbMountReleaseRef.current = null;
+      };
+    }, []);
 
     const clearAllPoolTimers = useCallback(() => {
       if (fallbackTimerRef.current !== null) {
@@ -1003,6 +1101,8 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       const targetDoc = singleSrcDoc;
       singleFallbackTimerRef.current = window.setTimeout(() => {
         singleFallbackTimerRef.current = null;
+        thumbMountReleaseRef.current?.();
+        thumbMountReleaseRef.current = null;
         if (singleSrcDocRef.current === targetDoc) {
           setReadySingleSrcDoc(targetDoc);
         }
@@ -1210,6 +1310,8 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
             window.clearTimeout(singleFallbackTimerRef.current);
             singleFallbackTimerRef.current = null;
           }
+          thumbMountReleaseRef.current?.();
+          thumbMountReleaseRef.current = null;
           setReadySingleSrcDoc(singleSrcDocRef.current);
           return;
         }
@@ -1334,9 +1436,11 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
 
                 // Active slot reveals cleanly on top (zIndex: 3);
                 // Retiring previous slot stays opaque directly beneath (zIndex: 2) during the 110ms crossfade;
-                // Warm preloaded/paused slots stay hidden at zIndex: 1, opacity: 0 ready for instant swap.
+                // Warm preloaded/paused slots stay hidden with visibility:hidden & contain:strict so
+                // Chromium drops their GPU compositor layers while keeping them warm in RAM for instant swap.
                 const zIndex = isActive ? 3 : isRetiring ? 2 : 1;
                 const slotOpacity = isActive ? (firstRevealed ? 1 : 0) : isRetiring ? 1 : 0;
+                const isDormantWarm = slot.ready && !isActive && !isRetiring;
                 const slotTransition =
                   isActive && firstRevealed && useFade
                     ? 'opacity 110ms ease-out'
@@ -1350,6 +1454,8 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
                     style={{
                       zIndex,
                       opacity: slotOpacity,
+                      visibility: isDormantWarm ? 'hidden' : 'visible',
+                      contain: isDormantWarm ? 'strict' : undefined,
                       transition: slotTransition,
                       pointerEvents: isActive && firstRevealed ? 'auto' : 'none',
                       backgroundColor: slot.backdrop || stageBackdrop,

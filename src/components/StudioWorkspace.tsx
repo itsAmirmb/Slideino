@@ -839,16 +839,27 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                         aria-current={isSelected ? 'true' : undefined}
                       >
                         <div className="aspect-video w-full bg-slate-100 dark:bg-slate-950 overflow-hidden relative border-b border-slate-100 dark:border-slate-800">
-                          <SlideFrame
-                            slide={slide}
-                            theme={activeTheme}
-                            libraries={deck.libraries}
-                            customResources={deck.customResources}
-                            sharedCss={deck.sharedCss}
-                            sharedAssets={deck.sharedAssets}
-                            aspectRatio={deck.aspectRatio}
-                            isThumbnail
-                          />
+                          {isSuspended ? (
+                            <div
+                              aria-hidden="true"
+                              className="w-full h-full"
+                              style={{
+                                backgroundColor:
+                                  slide.backgroundOverride || activeTheme.tokens.bg,
+                              }}
+                            />
+                          ) : (
+                            <SlideFrame
+                              slide={slide}
+                              theme={activeTheme}
+                              libraries={deck.libraries}
+                              customResources={deck.customResources}
+                              sharedCss={deck.sharedCss}
+                              sharedAssets={deck.sharedAssets}
+                              aspectRatio={deck.aspectRatio}
+                              isThumbnail
+                            />
+                          )}
                           {slide.hidden && (
                             <div className="absolute inset-0 bg-slate-950/55 flex items-center justify-center">
                               <EyeOff className="w-4 h-4 text-white" aria-label="Hidden slide" />

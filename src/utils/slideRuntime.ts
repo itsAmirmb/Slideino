@@ -349,14 +349,14 @@ function detectUsedLibraries(
     (/data-lucide\s*=/i.test(html) || /\blucide\s*\.\s*createIcons\b/.test(html)) &&
     (!isStandalone ||
       (!/<script[^>]+lucide/i.test(html) &&
-        (!hasBundledModule || /\blucide\s*\.\s*createIcons\b/.test(html))));
+        (!hasBundledModule || /\bwindow\.lucide\s*\./.test(html))));
 
   const usesGsap =
     libraries.gsap &&
     /\bgsap\s*\.|\bScrollTrigger\b/.test(html) &&
     (!isStandalone ||
       (!/<script[^>]+gsap/i.test(html) &&
-        (!hasBundledModule || /\b(?:window\.)?gsap\.(?:to|from|fromTo|timeline)\b/.test(html))));
+        (!hasBundledModule || /\bwindow\.gsap\s*\./.test(html))));
 
   const usesFontAwesome =
     libraries.fontawesome &&
@@ -841,6 +841,8 @@ function buildRuntimeBootstrapScript(
   var __slQueuedRafs = [];
   var __slPendingFragments = [];
   var __slNativeRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  var __slNativeSetInterval = window.setInterval ? window.setInterval.bind(window) : null;
+  var thumbnailFrozen = false;
 
   if (!IS_THUMBNAIL && !EDIT_MODE && __slNativeRaf) {
     window.requestAnimationFrame = function(cb) {
@@ -849,6 +851,19 @@ function buildRuntimeBootstrapScript(
         return 0;
       }
       return __slNativeRaf(cb);
+    };
+  }
+
+  if (!EDIT_MODE && __slNativeSetInterval) {
+    window.setInterval = function(handler, timeout) {
+      if (typeof handler !== 'function') {
+        return __slNativeSetInterval.apply(window, arguments);
+      }
+      var args = Array.prototype.slice.call(arguments, 2);
+      return __slNativeSetInterval(function() {
+        if ((!__slActive && !IS_THUMBNAIL) || thumbnailFrozen) return;
+        handler.apply(window, args);
+      }, timeout);
     };
   }
 
@@ -1220,10 +1235,12 @@ function buildRuntimeBootstrapScript(
     measureTimer = setTimeout(measureAndReportSize, delay || 40);
   }
 
-  var thumbnailFrozen = false;
   function freezeThumbnailLoops() {
     if (!IS_THUMBNAIL || thumbnailFrozen) return;
     thumbnailFrozen = true;
+    try {
+      document.documentElement.setAttribute('data-slideino-paused', 'true');
+    } catch (_) {}
     try {
       window.requestAnimationFrame = function() { return 0; };
     } catch (_) {}
@@ -1257,7 +1274,9 @@ function buildRuntimeBootstrapScript(
         width: lastReportedW,
         height: lastReportedH
       });
-      if (!__slActive && !EDIT_MODE && !IS_THUMBNAIL) {
+      if (IS_THUMBNAIL) {
+        freezeThumbnailLoops();
+      } else if (!__slActive && !EDIT_MODE) {
         __slRafFrozen = true;
         try { document.documentElement.setAttribute('data-slideino-paused', 'true'); } catch (_) {}
         pauseGsapAtStart();
@@ -1437,7 +1456,7 @@ function buildRuntimeBootstrapScript(
     }
     runFullReadyBarrier(pendingHydration);
     if (IS_THUMBNAIL) {
-      setTimeout(freezeThumbnailLoops, 2400);
+      setTimeout(freezeThumbnailLoops, 1200);
     }
   }
 
@@ -1452,7 +1471,7 @@ function buildRuntimeBootstrapScript(
       runFullReadyBarrier(pendingHydration);
     }
     if (IS_THUMBNAIL) {
-      setTimeout(freezeThumbnailLoops, 900);
+      setTimeout(freezeThumbnailLoops, 400);
     }
   });
 })();

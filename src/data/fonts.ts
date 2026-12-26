@@ -218,13 +218,16 @@ export function buildAutoGoogleFontsLink(
     .toLowerCase();
 
   const specs: string[] = [];
-  const lowerSource = combinedSource.toLowerCase();
+  const sanitizedSource = combinedSource
+    .replace(/data:[^;"')\s]+;base64,[A-Za-z0-9+/=\s]{64,}/gi, '')
+    .toLowerCase();
 
   for (const font of FONT_CATALOG) {
     const lowerName = font.name.toLowerCase();
     if (embeddedFonts.has(lowerName)) continue;
     if (existingGFontLinks.includes(lowerName.replace(/\s+/g, '+'))) continue;
-    if (lowerSource.includes(lowerName)) {
+    const escaped = lowerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(sanitizedSource)) {
       specs.push(`family=${font.googleSpec}`);
     }
   }
