@@ -181,9 +181,19 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
     () => [nextSlide, prevSlide].filter((s): s is NonNullable<typeof s> => Boolean(s)),
     [nextSlide, prevSlide]
   );
+  const [displayedSlide, setDisplayedSlide] = useState<{ id: string; fadeMs: number }>({
+    id: '',
+    fadeMs: 0,
+  });
+  const handleDisplayedSlideChange = useCallback((slideId: string, fadeMs: number) => {
+    setDisplayedSlide((prev) =>
+      prev.id === slideId && prev.fadeMs === fadeMs ? prev : { id: slideId, fadeMs }
+    );
+  }, []);
+  const annotationSlideId = displayedSlide.id;
   const currentAnnotations = useMemo(
-    () => annotationsBySlide[currentSlide.id] || [],
-    [annotationsBySlide, currentSlide.id]
+    () => (annotationSlideId ? annotationsBySlide[annotationSlideId] || [] : []),
+    [annotationsBySlide, annotationSlideId]
   );
   const canUndoAnnotation = (undoHistoryBySlide[currentSlide.id]?.length || 0) > 0;
 
@@ -654,7 +664,8 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const annotationOverlay = useMemo(
     () => (
       <PresentationAnnotationLayer
-        slideId={currentSlide.id}
+        slideId={annotationSlideId}
+        transitionMs={displayedSlide.fadeMs}
         tool={isAudienceMode ? 'pointer' : activeTool}
         color={strokeColor}
         laserColor={laserColor}
@@ -667,7 +678,8 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       />
     ),
     [
-      currentSlide.id,
+      annotationSlideId,
+      displayedSlide.fadeMs,
       isAudienceMode,
       activeTool,
       strokeColor,
@@ -732,6 +744,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 aspectRatio={deck.aspectRatio}
                 overlay={annotationOverlay}
                 onForwardKey={handleKeyAction}
+                onDisplayedSlideChange={handleDisplayedSlideChange}
               />
               {blackout && (
                 <div
@@ -924,6 +937,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
               aspectRatio={deck.aspectRatio}
               overlay={annotationOverlay}
               onForwardKey={handleKeyAction}
+              onDisplayedSlideChange={handleDisplayedSlideChange}
             />
           )}
           {isAudienceMode && showAudienceBanner && !blackout && !presentationEnded && (

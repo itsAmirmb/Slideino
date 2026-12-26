@@ -74,6 +74,7 @@ export interface RemoteLaserHandle {
 
 interface PresentationAnnotationLayerProps {
   slideId?: string;
+  transitionMs?: number;
   tool: AnnotationTool;
   color: string;
   laserColor: string;
@@ -260,6 +261,7 @@ function drawStrokeOnCanvas(
 
 const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps> = ({
   slideId,
+  transitionMs = 0,
   tool,
   color,
   laserColor,
@@ -304,6 +306,30 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
   const remoteActiveLaserStrokeRef = useRef<LaserStroke | null>(null);
   const laserRafRef = useRef<number | null>(null);
   const drawRafRef = useRef<number | null>(null);
+  const drawRevealRaf1Ref = useRef<number | null>(null);
+  const drawRevealRaf2Ref = useRef<number | null>(null);
+  const lastSlideIdRef = useRef<string | undefined>(undefined);
+  const transitionMsRef = useRef<number>(transitionMs);
+  transitionMsRef.current = transitionMs;
+
+  const cancelDrawReveal = useCallback(() => {
+    if (drawRevealRaf1Ref.current !== null) {
+      cancelAnimationFrame(drawRevealRaf1Ref.current);
+      drawRevealRaf1Ref.current = null;
+    }
+    if (drawRevealRaf2Ref.current !== null) {
+      cancelAnimationFrame(drawRevealRaf2Ref.current);
+      drawRevealRaf2Ref.current = null;
+    }
+  }, []);
+
+  const revealDrawCanvasNow = useCallback(() => {
+    cancelDrawReveal();
+    const canvas = drawCanvasRef.current;
+    if (!canvas) return;
+    canvas.style.transition = 'none';
+    canvas.style.opacity = '1';
+  }, [cancelDrawReveal]);
 
   const refreshRect = useCallback(() => {
     const el = containerRef.current;
@@ -324,6 +350,9 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
     }
     return canvas.getContext('2d');
   };
+
+  const getSyncedContext = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null =>
+    canvas.getContext('2d', { alpha: true });
 
   const renderCommittedLayer = useCallback(() => {
     const committed = committedCanvasRef.current;
@@ -347,7 +376,8 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
     drawRafRef.current = null;
     const canvas = drawCanvasRef.current;
     if (!canvas) return;
-    const ctx = drawCtxRef.current || getLowLatencyContext(canvas);
+    // Keep persistent ink compositor-synchronized so it never paints ahead of the underlying slide iframe
+    const ctx = drawCtxRef.current || getSyncedContext(canvas);
     if (!ctx) return;
     drawCtxRef.current = ctx;
     const { width, height, dpr } = sizeRef.current;
@@ -603,7 +633,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       if (drawCanvas) {
         drawCanvas.width = Math.max(1, Math.round(width * dpr));
         drawCanvas.height = Math.max(1, Math.round(height * dpr));
-        drawCtxRef.current = getLowLatencyContext(drawCanvas);
+        drawCtxRef.current = getSyncedContext(drawCanvas);
       }
 
       if (!committedCanvasRef.current && typeof document !== 'undefined') {
@@ -651,9 +681,50 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
   }, [renderCommittedLayer, renderDrawCanvas, renderLaserCanvas, refreshRect]);
 
   useEffect(() => {
-    renderCommittedLayer();
-    renderDrawCanvas();
-  }, [annotations, renderCommittedLayer, renderDrawCanvas]);
+    const slideChanged = lastSlideIdRef.current !== slideId;
+    lastSlideIdRef.current = slideId;
+
+    if (!slideChanged) {
+      renderCommittedLayer();
+      renderDrawCanvas();
+      return;
+    }
+
+    cancelDrawReveal();
+    const canvas = drawCanvasRef.current;
+
+    // On slide change, render into the hidden canvas first, then reveal only after the
+    // underlying iframe has committed its visible frame to the compositor.
+    if (canvas && annotations.length > 0 && slideId) {
+      canvas.style.transition = 'none';
+      canvas.style.opacity = '0';
+      renderCommittedLayer();
+      renderDrawCanvas();
+      const fadeMs = transitionMsRef.current;
+      drawRevealRaf1Ref.current = requestAnimationFrame(() => {
+        drawRevealRaf1Ref.current = null;
+        drawRevealRaf2Ref.current = requestAnimationFrame(() => {
+          drawRevealRaf2Ref.current = null;
+          const el = drawCanvasRef.current;
+          if (!el) return;
+          if (fadeMs > 0) {
+            el.style.transition = `opacity ${fadeMs}ms ease-out`;
+            el.style.opacity = '1';
+          } else {
+            el.style.transition = 'none';
+            el.style.opacity = '1';
+          }
+        });
+      });
+    } else {
+      renderCommittedLayer();
+      renderDrawCanvas();
+      if (canvas) {
+        canvas.style.transition = 'none';
+        canvas.style.opacity = '1';
+      }
+    }
+  }, [slideId, annotations, renderCommittedLayer, renderDrawCanvas, cancelDrawReveal]);
 
   // Clear ephemeral laser ink cleanly whenever the active slide changes
   useEffect(() => {
@@ -689,8 +760,11 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
   }, [tool, clearLaserCanvas]);
 
   useEffect(() => {
-    return () => clearLaserCanvas();
-  }, [clearLaserCanvas]);
+    return () => {
+      cancelDrawReveal();
+      clearLaserCanvas();
+    };
+  }, [cancelDrawReveal, clearLaserCanvas]);
 
   const toLocalPoint = (clientX: number, clientY: number) => {
     const r = rectRef.current;
@@ -903,6 +977,7 @@ const PresentationAnnotationLayerImpl: React.FC<PresentationAnnotationLayerProps
       return;
     }
 
+    revealDrawCanvasNow();
     activeStrokeRef.current = {
       id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       tool: currentTool,

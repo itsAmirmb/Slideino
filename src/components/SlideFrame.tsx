@@ -59,6 +59,7 @@ interface SlideFrameProps {
   ) => void;
   onEditorUndo?: () => void;
   onEditorRedo?: () => void;
+  onDisplayedSlideChange?: (slideId: string, transitionMs: number) => void;
   overlay?: React.ReactNode;
   className?: string;
 }
@@ -249,6 +250,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onLayersChange,
       onEditorUndo,
       onEditorRedo,
+      onDisplayedSlideChange,
       overlay,
       className = '',
     },
@@ -287,6 +289,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onLayersChange,
       onEditorUndo,
       onEditorRedo,
+      onDisplayedSlideChange,
     });
     callbacksRef.current = {
       onForwardKey,
@@ -295,6 +298,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onLayersChange,
       onEditorUndo,
       onEditorRedo,
+      onDisplayedSlideChange,
     };
 
     const staticAutoDims = useMemo(
@@ -868,6 +872,15 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
         setActiveSlot(targetSlot);
         setFirstRevealed(true);
 
+        // Notify overlays (e.g. persistent annotations) only once this slide slot is truly revealed
+        const useFade =
+          wasRevealed &&
+          prevSlot !== targetSlot &&
+          !renderEnvRef.current.prefersReducedMotion &&
+          !renderEnvRef.current.editMode &&
+          slot.transition !== 'none';
+        callbacksRef.current.onDisplayedSlideChange?.(slot.slideId, useFade ? 110 : 0);
+
         // Immediately activate animations & rAF loops in the newly active slide
         sendSlotLifecycle(targetSlot, 'slide-activate');
 
@@ -1436,8 +1449,8 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
 
                 // Active slot reveals cleanly on top (zIndex: 3);
                 // Retiring previous slot stays opaque directly beneath (zIndex: 2) during the 110ms crossfade;
-                // Warm preloaded/paused slots stay hidden with visibility:hidden & contain:strict so
-                // Chromium drops their GPU compositor layers while keeping them warm in RAM for instant swap.
+                // Warm preloaded/paused slots stay hidden with visibility:hidden so they skip painting while
+                // keeping their rasterized tiles intact for flicker-free instant Back navigation.
                 const zIndex = isActive ? 3 : isRetiring ? 2 : 1;
                 const slotOpacity = isActive ? (firstRevealed ? 1 : 0) : isRetiring ? 1 : 0;
                 const isDormantWarm = slot.ready && !isActive && !isRetiring;
@@ -1455,7 +1468,6 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
                       zIndex,
                       opacity: slotOpacity,
                       visibility: isDormantWarm ? 'hidden' : 'visible',
-                      contain: isDormantWarm ? 'strict' : undefined,
                       transition: slotTransition,
                       pointerEvents: isActive && firstRevealed ? 'auto' : 'none',
                       backgroundColor: slot.backdrop || stageBackdrop,
