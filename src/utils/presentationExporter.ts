@@ -813,6 +813,7 @@ export async function exportStandalonePresentationHtml(
     var syncId = urlParams.get('sync') || defaultSyncKey;
     var syncChannelName = 'slideino-standalone-sync:' + syncId;
     var syncStorageKey = 'slideino_standalone_pkt:' + syncId;
+    var syncStateKey = 'slideino_standalone_state:' + syncId;
     var syncRole = isAudienceMode ? 'audience' : 'presenter';
     var syncSenderId = syncRole + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
     var syncSeq = 0;
@@ -821,6 +822,40 @@ export async function exportStandalonePresentationHtml(
     var syncBc = null;
     var lastSyncLaserEmit = 0;
     var lastStorageLaserEmit = 0;
+    var hasInitialSlide = Boolean(hashMatch);
+    var audienceRendered = !isAudienceMode;
+    var audienceWaitTimer = null;
+
+    function saveSyncSnapshot() {
+      if (isAudienceMode) return;
+      try {
+        localStorage.setItem(syncStateKey, JSON.stringify({
+          ts: Date.now(),
+          state: { slideIndex: index, blackout: blackoutOpen }
+        }));
+      } catch (_) {}
+    }
+
+    function readSyncSnapshot() {
+      try {
+        var raw = localStorage.getItem(syncStateKey);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        if (!parsed || !parsed.state || typeof parsed.state.slideIndex !== 'number') return null;
+        if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts > 43200000) return null;
+        return parsed.state;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    if (isAudienceMode) {
+      var snap = readSyncSnapshot();
+      if (snap && snap.slideIndex >= 0 && snap.slideIndex < slides.length) {
+        index = snap.slideIndex;
+        hasInitialSlide = true;
+      }
+    }
 
     function buildAudienceHref() {
       try {
@@ -1777,6 +1812,7 @@ export async function exportStandalonePresentationHtml(
     }
 
     function broadcastState(includeAnnotations) {
+      saveSyncSnapshot();
       var st = { slideIndex: index, blackout: blackoutOpen };
       if (includeAnnotations) st.annotationsBySlide = annotationsBySlide;
       sendSync({ type: 'state', state: st });
@@ -1832,13 +1868,18 @@ export async function exportStandalonePresentationHtml(
       }
       if (syncPeers[env.senderId]) syncPeers[env.senderId].lastSeen = Date.now();
       if (p.type === 'state' && p.state) {
+        if (audienceWaitTimer) {
+          clearTimeout(audienceWaitTimer);
+          audienceWaitTimer = null;
+        }
         if (isAudienceMode && presentationEnded) {
           setAudienceEnded(false);
         }
         var targetIdx = Math.max(0, Math.min(slides.length - 1, Number(p.state.slideIndex || 0)));
-        if (targetIdx !== index) {
-          var dir = targetIdx >= index ? 1 : -1;
+        if (!audienceRendered || targetIdx !== index) {
+          var dir = audienceRendered ? (targetIdx >= index ? 1 : -1) : 0;
           index = targetIdx;
+          audienceRendered = true;
           render(dir);
         }
         setBlackout(Boolean(p.state.blackout), true);
@@ -1903,6 +1944,7 @@ export async function exportStandalonePresentationHtml(
       if (syncClosed) return;
       if (!isAudienceMode) {
         sendSync({ type: 'presentation-ended', role: syncRole });
+        try { localStorage.removeItem(syncStateKey); } catch (_) {}
       }
       sendSync({ type: 'goodbye', role: syncRole });
       try { localStorage.removeItem(syncStorageKey); } catch (_) {}
@@ -1949,14 +1991,22 @@ export async function exportStandalonePresentationHtml(
     });
     window.addEventListener('pagehide', teardownPresentation);
     window.addEventListener('beforeunload', teardownPresentation);
+    if (!isAudienceMode) saveSyncSnapshot();
     sendSync({ type: 'hello', role: syncRole });
+    if (isAudienceMode) {
+      setTimeout(function() { sendSync({ type: 'hello', role: syncRole }); }, 250);
+    }
     syncHeartbeatId = setInterval(function() {
       sendSync({ type: 'ping', role: syncRole }, Boolean(syncBc));
       updateSyncUi();
     }, 2000);
 
+    if (btnAudience) btnAudience.addEventListener('click', saveSyncSnapshot);
+    if (btnOpenAudience) btnOpenAudience.addEventListener('click', saveSyncSnapshot);
+
     if (btnCopyAudience) {
       btnCopyAudience.addEventListener('click', function() {
+        saveSyncSnapshot();
         var href = buildAudienceHref();
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(href).then(function() {
@@ -2229,7 +2279,18 @@ export async function exportStandalonePresentationHtml(
       setTimeout(layout, 60);
     });
     bumpControls(true);
-    render(0);
+    if (!isAudienceMode || hasInitialSlide) {
+      audienceRendered = true;
+      render(0);
+    } else {
+      audienceWaitTimer = setTimeout(function() {
+        audienceWaitTimer = null;
+        if (!audienceRendered) {
+          audienceRendered = true;
+          render(0);
+        }
+      }, 750);
+    }
   })();
   </script>
 </body>

@@ -4,6 +4,7 @@ export type SyncWindowRole = 'presenter' | 'audience';
 
 export interface SyncPresentationState {
   slideIndex: number;
+  slideId?: string;
   blackout: boolean;
   annotationsBySlide?: Record<string, AnnotationStroke[]>;
 }
@@ -49,6 +50,91 @@ export interface PresentationSyncBridge {
   close: (options?: { endPresentation?: boolean }) => void;
 }
 
+const SYNC_STATE_MAX_AGE_MS = 1000 * 60 * 60 * 12; // 12 hours
+
+interface StoredSyncState {
+  ts: number;
+  state: SyncPresentationState;
+}
+
+function getSyncStateStorageKey(syncId: string): string {
+  return `slideino_sync_state:${syncId}`;
+}
+
+export function saveSyncedPresentationState(
+  syncId: string,
+  state: SyncPresentationState
+): void {
+  const key = getSyncStateStorageKey(syncId);
+  let mergedAnnotations = state.annotationsBySlide;
+  try {
+    const existingRaw = window.localStorage.getItem(key);
+    if (!mergedAnnotations && existingRaw) {
+      const parsed = JSON.parse(existingRaw) as StoredSyncState;
+      if (parsed?.state?.annotationsBySlide) {
+        mergedAnnotations = parsed.state.annotationsBySlide;
+      }
+    }
+  } catch {
+    // Ignore malformed existing snapshot
+  }
+
+  const baseState: SyncPresentationState = {
+    slideIndex: state.slideIndex,
+    ...(state.slideId ? { slideId: state.slideId } : {}),
+    blackout: Boolean(state.blackout),
+  };
+
+  try {
+    const snapshot: StoredSyncState = {
+      ts: Date.now(),
+      state: {
+        ...baseState,
+        ...(mergedAnnotations ? { annotationsBySlide: mergedAnnotations } : {}),
+      },
+    };
+    window.localStorage.setItem(key, JSON.stringify(snapshot));
+  } catch {
+    // Retry without annotations so the authoritative slideIndex is still saved even near quota
+    try {
+      const compactSnapshot: StoredSyncState = {
+        ts: Date.now(),
+        state: baseState,
+      };
+      window.localStorage.setItem(key, JSON.stringify(compactSnapshot));
+    } catch {
+      // Ignore storage errors in private/restricted modes
+    }
+  }
+}
+
+export function readSyncedPresentationState(
+  syncId: string
+): SyncPresentationState | null {
+  try {
+    const raw = window.localStorage.getItem(getSyncStateStorageKey(syncId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSyncState;
+    if (!parsed || !parsed.state || typeof parsed.state.slideIndex !== 'number') {
+      return null;
+    }
+    if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts > SYNC_STATE_MAX_AGE_MS) {
+      return null;
+    }
+    return parsed.state;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSyncedPresentationState(syncId: string): void {
+  try {
+    window.localStorage.removeItem(getSyncStateStorageKey(syncId));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function buildAudienceWindowUrl(
   deckId: string,
   syncId: string,
@@ -60,7 +146,7 @@ export function buildAudienceWindowUrl(
     url.searchParams.set('deckId', deckId);
     url.searchParams.set('sync', syncId);
     url.searchParams.set('slide', String(slideIndex + 1));
-    url.hash = '';
+    url.hash = `slide-${slideIndex + 1}`;
     return url.toString();
   } catch {
     const params = new URLSearchParams({
@@ -69,7 +155,7 @@ export function buildAudienceWindowUrl(
       sync: syncId,
       slide: String(slideIndex + 1),
     });
-    return `?${params.toString()}`;
+    return `?${params.toString()}#slide-${slideIndex + 1}`;
   }
 }
 
@@ -78,21 +164,46 @@ export function parseAudienceUrlParams(): {
   deckId: string | null;
   syncId: string | null;
   slideIndex: number;
+  hasExplicitSlide: boolean;
 } {
   try {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
     const deckId = params.get('deckId');
     const syncId = params.get('sync');
-    const slideParam = Number(params.get('slide') || '1');
+    const rawSlideParam = params.get('slide');
+    let slideNumber = rawSlideParam ? Number(rawSlideParam) : NaN;
+    if (!Number.isFinite(slideNumber) || slideNumber < 1) {
+      const hashMatch = (window.location.hash || '').match(/^#slide[-=](\d+)$/i);
+      if (hashMatch) {
+        slideNumber = Number(hashMatch[1]);
+      }
+    }
+    const urlSlideIndex =
+      Number.isFinite(slideNumber) && slideNumber >= 1 ? Math.floor(slideNumber) - 1 : -1;
+    const effectiveSync = syncId || (deckId ? `deck-${deckId}` : null);
+    const storedSlideIndex =
+      view === 'audience' && effectiveSync
+        ? readSyncedPresentationState(effectiveSync)?.slideIndex
+        : undefined;
+    const hasStored = typeof storedSlideIndex === 'number' && storedSlideIndex >= 0;
+    const hasUrl = urlSlideIndex >= 0;
+    const resolvedSlideIndex = hasStored ? storedSlideIndex : hasUrl ? urlSlideIndex : 0;
     return {
       isAudienceView: view === 'audience',
       deckId: deckId || null,
       syncId: syncId || null,
-      slideIndex: Number.isFinite(slideParam) && slideParam >= 1 ? Math.floor(slideParam) - 1 : 0,
+      slideIndex: resolvedSlideIndex,
+      hasExplicitSlide: hasStored || hasUrl,
     };
   } catch {
-    return { isAudienceView: false, deckId: null, syncId: null, slideIndex: 0 };
+    return {
+      isAudienceView: false,
+      deckId: null,
+      syncId: null,
+      slideIndex: 0,
+      hasExplicitSlide: false,
+    };
   }
 }
 
@@ -141,6 +252,9 @@ export function createPresentationSyncBridge(
     sendOpts?: { skipStorageFallback?: boolean }
   ) => {
     if (closed) return;
+    if (role === 'presenter' && payload.type === 'state') {
+      saveSyncedPresentationState(syncId, payload.state);
+    }
     seq += 1;
     const envelope: SyncEnvelope = {
       channel: channelName,
@@ -174,7 +288,25 @@ export function createPresentationSyncBridge(
       try {
         window.localStorage.setItem(storageKey, JSON.stringify(envelope));
       } catch {
-        // Ignore quota / privacy mode storage errors
+        // Retry state relay without annotations if storage is near quota
+        if (payload.type === 'state' && payload.state.annotationsBySlide) {
+          try {
+            const compactEnv: SyncEnvelope = {
+              ...envelope,
+              payload: {
+                ...payload,
+                state: {
+                  slideIndex: payload.state.slideIndex,
+                  ...(payload.state.slideId ? { slideId: payload.state.slideId } : {}),
+                  blackout: payload.state.blackout,
+                },
+              },
+            };
+            window.localStorage.setItem(storageKey, JSON.stringify(compactEnv));
+          } catch {
+            // Ignore quota / privacy mode storage errors
+          }
+        }
       }
     }
   };
@@ -242,6 +374,7 @@ export function createPresentationSyncBridge(
     if (closed) return;
     if (closeOpts?.endPresentation && role === 'presenter') {
       send({ type: 'presentation-ended', role });
+      clearSyncedPresentationState(syncId);
     }
     send({ type: 'goodbye', role });
     // Immediately purge transient storage relay key so no stale sync state lingers after close

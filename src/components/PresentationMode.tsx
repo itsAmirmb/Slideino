@@ -44,7 +44,10 @@ import {
 import {
   buildAudienceWindowUrl,
   createPresentationSyncBridge,
+  parseAudienceUrlParams,
   PresentationSyncBridge,
+  readSyncedPresentationState,
+  saveSyncedPresentationState,
   SyncWindowRole,
 } from '../utils/presentationSync';
 
@@ -121,15 +124,40 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const isAudienceMode = viewRole === 'audience';
   const effectiveSyncId = syncSessionId || `deck-${deck.id}`;
 
-  const activeSlides = deck.slides.filter((s) => !s.hidden);
-  const slides = activeSlides.length > 0 ? activeSlides : deck.slides;
+  const slides = useMemo(() => {
+    const activeSlides = deck.slides.filter((s) => !s.hidden);
+    return activeSlides.length > 0 ? activeSlides : deck.slides;
+  }, [deck.slides]);
+  const slidesRef = useRef(slides);
+  slidesRef.current = slides;
 
-  const [currentIndex, setCurrentIndex] = useState(() =>
-    Math.min(Math.max(0, initialSlideIndex), slides.length - 1)
+  const initialSyncedState = useMemo(
+    () => (isAudienceMode ? readSyncedPresentationState(effectiveSyncId) : null),
+    [isAudienceMode, effectiveSyncId]
+  );
+  const initialAudienceUrl = useMemo(
+    () => (isAudienceMode ? parseAudienceUrlParams() : null),
+    [isAudienceMode]
+  );
+
+  const [currentIndex, setCurrentIndex] = useState(() => {
+    if (isAudienceMode && initialSyncedState) {
+      if (initialSyncedState.slideId) {
+        const byId = slides.findIndex((s) => s.id === initialSyncedState.slideId);
+        if (byId !== -1) return byId;
+      }
+      return Math.min(Math.max(0, initialSyncedState.slideIndex), slides.length - 1);
+    }
+    return Math.min(Math.max(0, initialSlideIndex), slides.length - 1);
+  });
+  // If Audience Window opens with neither an explicit URL slide nor a stored snapshot yet,
+  // hold SlideFrame briefly so Slide 1 never flashes while waiting for the presenter's state reply.
+  const [audienceReady, setAudienceReady] = useState(() =>
+    !isAudienceMode || Boolean(initialSyncedState) || Boolean(initialAudienceUrl?.hasExplicitSlide)
   );
   const [presenterView, setPresenterView] = useState(false);
   const [gridOpen, setGridOpen] = useState(false);
-  const [blackout, setBlackout] = useState(false);
+  const [blackout, setBlackout] = useState(() => Boolean(initialSyncedState?.blackout));
   const [helpOpen, setHelpOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -151,7 +179,9 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const [strokeColor, setStrokeColor] = useState<string>(ANNOTATION_COLORS[0].value);
   const [laserColor, setLaserColor] = useState<string>(LASER_COLORS[0].value);
   const [strokeSize, setStrokeSize] = useState<number>(ANNOTATION_SIZES[1].value);
-  const [annotationsBySlide, setAnnotationsBySlide] = useState<Record<string, AnnotationStroke[]>>({});
+  const [annotationsBySlide, setAnnotationsBySlide] = useState<Record<string, AnnotationStroke[]>>(
+    () => initialSyncedState?.annotationsBySlide || {}
+  );
   const [undoHistoryBySlide, setUndoHistoryBySlide] = useState<Record<string, AnnotationStroke[][]>>({});
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -211,16 +241,18 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
 
   const broadcastState = useCallback(
     (nextIndex: number, nextBlackout: boolean, nextAnnotations?: Record<string, AnnotationStroke[]>) => {
+      const targetSlideId = slides[nextIndex]?.id;
       syncBridgeRef.current?.send({
         type: 'state',
         state: {
           slideIndex: nextIndex,
+          ...(targetSlideId ? { slideId: targetSlideId } : {}),
           blackout: nextBlackout,
           ...(nextAnnotations ? { annotationsBySlide: nextAnnotations } : {}),
         },
       });
     },
-    []
+    [slides]
   );
 
   const goTo = useCallback(
@@ -334,8 +366,14 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
 
   const handleStageMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      // Never auto-reveal while manually hidden or while actively drawing/pressing mouse button
-      if (toolbarHiddenRef.current || (e.buttons & 1) !== 0) return;
+      if ((e.buttons & 1) !== 0) return;
+      // Even when manually hidden, brushing the very bottom edge brings the toolbar back so controls are never trapped
+      if (toolbarHiddenRef.current) {
+        if (window.innerHeight - e.clientY <= 28) {
+          showToolbar();
+        }
+        return;
+      }
       // While using Laser or Drawing tools, avoid popping up the dock on every slide pointer move;
       // bring it back smoothly whenever the cursor approaches the bottom dock area.
       if (activeToolRef.current !== 'pointer') {
@@ -346,7 +384,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       }
       bumpControls(false);
     },
-    [bumpControls]
+    [bumpControls, showToolbar]
   );
 
   useEffect(() => {
@@ -359,14 +397,19 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
   const selectTool = useCallback(
     (next: AnnotationTool) => {
       setActiveTool(next);
+      if (next !== 'pointer') {
+        setToolOptionsHidden(false);
+      }
       if (next !== 'pointer' && next !== 'laser') {
         setLastDrawTool(next);
       }
-      if (!toolbarHiddenRef.current) {
+      if (toolbarHiddenRef.current) {
+        showToolbar();
+      } else {
         bumpControls(true);
       }
     },
-    [bumpControls]
+    [bumpControls, showToolbar]
   );
 
   const annotationsBySlideRef = useRef(annotationsBySlide);
@@ -403,6 +446,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
               type: 'state',
               state: {
                 slideIndex: currentIndexRef.current,
+                slideId: currentSlideIdRef.current,
                 blackout: blackoutRef.current,
                 annotationsBySlide: annotationsBySlideRef.current,
               },
@@ -420,13 +464,20 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
           return;
         }
         if (msg.type === 'state') {
-          const clamped = Math.max(0, Math.min(slides.length - 1, msg.state.slideIndex));
+          const currentSlides = slidesRef.current;
+          let targetIdx = msg.state.slideIndex;
+          if (msg.state.slideId) {
+            const byId = currentSlides.findIndex((s) => s.id === msg.state.slideId);
+            if (byId !== -1) targetIdx = byId;
+          }
+          const clamped = Math.max(0, Math.min(currentSlides.length - 1, targetIdx));
           setCurrentIndex(clamped);
           setBlackout(Boolean(msg.state.blackout));
           if (msg.state.annotationsBySlide) {
             setAnnotationsBySlide(msg.state.annotationsBySlide);
           }
           if (isAudienceMode) {
+            setAudienceReady(true);
             setPresentationEnded(false);
             setCloseTabHint(false);
             setShowAudienceBanner(false);
@@ -449,11 +500,35 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       },
     });
     syncBridgeRef.current = bridge;
+
+    let retryTimerId: number | null = null;
+    let readyFallbackId: number | null = null;
+    if (viewRole === 'presenter') {
+      // Write authoritative snapshot immediately so any Audience Window opened right now starts on the current slide
+      saveSyncedPresentationState(effectiveSyncId, {
+        slideIndex: currentIndexRef.current,
+        slideId: currentSlideIdRef.current,
+        blackout: blackoutRef.current,
+        annotationsBySlide: annotationsBySlideRef.current,
+      });
+    } else {
+      // Send a quick follow-up hello in case the presenter tab finished waking up after initial tab open
+      retryTimerId = window.setTimeout(() => {
+        bridge.send({ type: 'hello', role: 'audience' });
+      }, 250);
+      // Failsafe so Audience Window never stays blank if opened standalone with no presenter running
+      readyFallbackId = window.setTimeout(() => {
+        setAudienceReady(true);
+      }, 750);
+    }
+
     return () => {
+      if (retryTimerId !== null) window.clearTimeout(retryTimerId);
+      if (readyFallbackId !== null) window.clearTimeout(readyFallbackId);
       bridge.close({ endPresentation: viewRole === 'presenter' });
       syncBridgeRef.current = null;
     };
-  }, [effectiveSyncId, viewRole, slides.length, isAudienceMode]);
+  }, [effectiveSyncId, viewRole, isAudienceMode]);
 
   const handleLaserMove = useCallback((event: LaserMoveEvent) => {
     // Avoid allocating/posting high-frequency BroadcastChannel messages when no Audience Window is connected
@@ -471,7 +546,18 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
     });
   }, []);
 
+  const persistSyncSnapshot = useCallback(() => {
+    if (isAudienceMode) return;
+    saveSyncedPresentationState(effectiveSyncId, {
+      slideIndex: currentIndexRef.current,
+      slideId: currentSlideIdRef.current,
+      blackout: blackoutRef.current,
+      annotationsBySlide: annotationsBySlideRef.current,
+    });
+  }, [isAudienceMode, effectiveSyncId]);
+
   const handleCopyAudienceLink = useCallback(async () => {
+    persistSyncSnapshot();
     try {
       await navigator.clipboard.writeText(audienceUrl);
       setCopiedAudienceLink(true);
@@ -479,7 +565,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
     } catch {
       // Ignore clipboard permission errors
     }
-  }, [audienceUrl]);
+  }, [audienceUrl, persistSyncSnapshot]);
 
   const handleCommitStroke = useCallback(
     (stroke: AnnotationStroke) => {
@@ -720,11 +806,29 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
         />
       </div>
 
-      {/* Main Presentation Stage or Private Presenter Split View */}
-      {!isAudienceMode && presenterView ? (
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 p-5 overflow-y-auto">
-          <div className="lg:col-span-8 flex flex-col gap-3 min-h-[340px]">
-            <div className="flex items-center justify-between gap-3 text-xs text-slate-400">
+      {/* Main Presentation Stage — single persistent SlideFrame so toggling Presenter View never reloads or flashes black */}
+      <div
+        className={
+          !isAudienceMode && presenterView
+            ? 'flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 p-5 overflow-y-auto'
+            : 'flex-1 min-h-0 relative flex flex-col'
+        }
+        onClick={() => {
+          if (isAudienceMode && showAudienceBanner) setShowAudienceBanner(false);
+        }}
+      >
+        <div
+          className={
+            !isAudienceMode && presenterView
+              ? 'lg:col-span-8 flex flex-col gap-3 min-h-[280px] sm:min-h-[340px] h-full'
+              : 'flex-1 min-h-0 relative flex items-center justify-center p-2 sm:p-4'
+          }
+        >
+          {!isAudienceMode && presenterView && (
+            <div
+              key="presenter-stage-header"
+              className="flex items-center justify-between gap-3 text-xs text-slate-400"
+            >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="truncate">Current Slide · {currentSlide.title}</span>
               </div>
@@ -732,7 +836,60 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 {String(currentIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
               </span>
             </div>
-            <div className="relative flex-1 min-h-0 rounded-xl overflow-hidden border border-slate-800 bg-black p-2">
+          )}
+
+          <div
+            key="stage-frame-wrap"
+            className={
+              !isAudienceMode && presenterView
+                ? 'relative flex-1 min-h-0 w-full rounded-xl overflow-hidden border border-slate-800 bg-slate-950 p-2'
+                : 'relative w-full h-full flex items-center justify-center'
+            }
+          >
+            {isAudienceMode && presentationEnded ? (
+              <div className="flex flex-col items-center justify-center text-center max-w-md px-6 py-8">
+                <div className="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mb-4">
+                  <MonitorOff className="w-5 h-5 text-slate-400" aria-hidden="true" />
+                </div>
+                <h1 className="font-display text-lg font-semibold text-white">
+                  Presentation ended
+                </h1>
+                <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                  The presenter closed the presentation. You can close this tab, or leave it open to reconnect automatically when they present again.
+                </p>
+                <div className="flex items-center gap-2.5 mt-5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.close();
+                      window.setTimeout(() => setCloseTabHint(true), 180);
+                    }}
+                    className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    Close Tab
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPresentationEnded(false);
+                      setCloseTabHint(false);
+                    }}
+                    className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    Resume Slide View
+                  </button>
+                </div>
+                {closeTabHint && (
+                  <p className="text-[11px] text-slate-500 mt-3">
+                    Your browser prevents tabs from closing themselves — press Ctrl+W or Cmd+W to close this tab.
+                  </p>
+                )}
+              </div>
+            ) : isAudienceMode && !audienceReady ? (
+              <div className="flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <span>Syncing with presenter…</span>
+              </div>
+            ) : (
               <SlideFrame
                 slide={currentSlide}
                 preloadSlides={preloadSlides}
@@ -746,24 +903,64 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 onForwardKey={handleKeyAction}
                 onDisplayedSlideChange={handleDisplayedSlideChange}
               />
-              {blackout && (
-                <div
-                  onClick={() => toggleBlackout(false)}
-                  className="absolute inset-0 bg-black/85 z-20 flex flex-col items-center justify-center gap-2 cursor-pointer"
-                >
-                  <MonitorOff className="w-6 h-6 text-slate-400" />
-                  <span className="text-xs font-medium text-slate-200">
-                    Audience screen blacked out
-                  </span>
-                  <span className="text-[11px] text-slate-400">
-                    Press B or click here to resume
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
+            )}
 
-          <div className="lg:col-span-4 flex flex-col gap-3.5 min-h-0">
+            {isAudienceMode && showAudienceBanner && !blackout && !presentationEnded && (
+              <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-4 py-2 rounded-xl bg-slate-900/95 border border-slate-700/80 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    syncedPresenterCount > 0 ? 'bg-emerald-500' : 'bg-amber-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="whitespace-nowrap">
+                  Audience Window {syncedPresenterCount > 0 ? '· Synced with Presenter' : '· Ready'} — Move to projector or share this tab, then press{' '}
+                  <strong className="font-mono text-white">F</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAudienceBanner(false)}
+                  className="p-0.5 rounded text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Dismiss notice"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {blackout && !presentationEnded && (
+              <div
+                onClick={() => toggleBlackout(false)}
+                className={`absolute inset-0 z-20 flex flex-col items-center gap-2 cursor-pointer ${
+                  !isAudienceMode && presenterView
+                    ? 'bg-black/85 justify-center'
+                    : 'bg-black justify-end pb-8'
+                }`}
+              >
+                {!isAudienceMode && presenterView ? (
+                  <>
+                    <MonitorOff className="w-6 h-6 text-slate-400" />
+                    <span className="text-xs font-medium text-slate-200">
+                      Audience screen blacked out
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Press B or click here to resume
+                    </span>
+                  </>
+                ) : (
+                  !isAudienceMode && (
+                    <span className="text-xs text-slate-500">
+                      Screen blacked out — press B or click to resume
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {!isAudienceMode && presenterView && (
+          <div key="presenter-sidebar" className="lg:col-span-4 flex flex-col gap-3.5 min-h-0">
             {/* Dual-Screen Audience Window Control */}
             <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -810,6 +1007,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 href={audienceUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={persistSyncSnapshot}
                 className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -878,115 +1076,20 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
               </div>
             </div>
           </div>
-        </div>
-      ) : (
-        <div
-          className="flex-1 min-h-0 relative flex items-center justify-center p-2 sm:p-4"
-          onClick={() => {
-            if (isAudienceMode && showAudienceBanner) setShowAudienceBanner(false);
-          }}
-        >
-          {isAudienceMode && presentationEnded ? (
-            <div className="flex flex-col items-center justify-center text-center max-w-md px-6 py-8">
-              <div className="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mb-4">
-                <MonitorOff className="w-5 h-5 text-slate-400" aria-hidden="true" />
-              </div>
-              <h1 className="font-display text-lg font-semibold text-white">
-                Presentation ended
-              </h1>
-              <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                The presenter closed the presentation. You can close this tab, or leave it open to reconnect automatically when they present again.
-              </p>
-              <div className="flex items-center gap-2.5 mt-5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    window.close();
-                    window.setTimeout(() => setCloseTabHint(true), 180);
-                  }}
-                  className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium transition-colors cursor-pointer"
-                >
-                  Close Tab
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPresentationEnded(false);
-                    setCloseTabHint(false);
-                  }}
-                  className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors cursor-pointer"
-                >
-                  Resume Slide View
-                </button>
-              </div>
-              {closeTabHint && (
-                <p className="text-[11px] text-slate-500 mt-3">
-                  Your browser prevents tabs from closing themselves — press Ctrl+W or Cmd+W to close this tab.
-                </p>
-              )}
-            </div>
-          ) : (
-            <SlideFrame
-              slide={currentSlide}
-              preloadSlides={preloadSlides}
-              theme={theme}
-              libraries={deck.libraries}
-              customResources={deck.customResources}
-              sharedCss={deck.sharedCss}
-              sharedAssets={deck.sharedAssets}
-              aspectRatio={deck.aspectRatio}
-              overlay={annotationOverlay}
-              onForwardKey={handleKeyAction}
-              onDisplayedSlideChange={handleDisplayedSlideChange}
-            />
-          )}
-          {isAudienceMode && showAudienceBanner && !blackout && !presentationEnded && (
-            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-4 py-2 rounded-xl bg-slate-900/95 border border-slate-700/80 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  syncedPresenterCount > 0 ? 'bg-emerald-500' : 'bg-amber-400'
-                }`}
-                aria-hidden="true"
-              />
-              <span className="whitespace-nowrap">
-                Audience Window {syncedPresenterCount > 0 ? '· Synced with Presenter' : '· Ready'} — Move to projector or share this tab, then press{' '}
-                <strong className="font-mono text-white">F</strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowAudienceBanner(false)}
-                className="p-0.5 rounded text-slate-400 hover:text-white cursor-pointer"
-                aria-label="Dismiss notice"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-          {blackout && !presentationEnded && (
-            <div
-              onClick={() => toggleBlackout(false)}
-              className="absolute inset-0 bg-black z-20 flex items-end justify-center pb-8 cursor-pointer"
-            >
-              {!isAudienceMode && (
-                <span className="text-xs text-slate-600">
-                  Screen blacked out — press B or click to resume
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+        )}
+      </div>
 
-      {/* Discreet Bottom-Center Reveal Handle When Toolbar Is Manually Hidden */}
+      {/* Clearly Visible Bottom-Center Reveal Handle When Toolbar Is Hidden */}
       {toolbarHidden && !(isAudienceMode && presentationEnded) && (
         <button
           type="button"
           onClick={showToolbar}
-          className="fixed bottom-2 left-1/2 -translate-x-1/2 z-30 h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-900/80 border border-slate-700/70 text-slate-300 hover:text-white hover:bg-slate-900 opacity-15 hover:opacity-100 focus-visible:opacity-100 transition-opacity duration-200 cursor-pointer backdrop-blur-sm"
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 h-8 px-3 inline-flex items-center gap-1.5 rounded-xl bg-slate-900/92 border border-slate-600/80 text-xs font-medium text-slate-100 hover:bg-slate-800 shadow-lg opacity-85 hover:opacity-100 focus-visible:opacity-100 transition-all duration-200 cursor-pointer backdrop-blur-md"
           aria-label="Show presentation toolbar (T)"
           title="Show Toolbar (T)"
         >
           <ChevronUp className="w-3.5 h-3.5" />
+          <span>Show toolbar</span>
         </button>
       )}
 
@@ -1203,6 +1306,20 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
           </div>
         )}
 
+        {/* 3. Un-clipped Re-Expand Pill When Laser / Drawing Options Are Collapsed */}
+        {!isAudienceMode && (isLaserActive || isDrawingToolActive) && toolOptionsHidden && (
+          <button
+            type="button"
+            onClick={() => setToolOptionsHidden(false)}
+            className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-slate-900/95 border border-slate-700/80 text-[11px] font-medium text-slate-200 hover:bg-slate-800 hover:text-white shadow-lg cursor-pointer backdrop-blur-md"
+            aria-label="Show tool options (O)"
+            title={isLaserActive ? 'Show Laser Options (O)' : 'Show Drawing Options (O)'}
+          >
+            <ChevronUp className="w-3.5 h-3.5" />
+            <span>{isLaserActive ? 'Laser options' : 'Drawing options'}</span>
+          </button>
+        )}
+
         <nav
           aria-label="Presentation controls"
           className="flex items-center gap-0.5 sm:gap-1 px-2 sm:px-2.5 py-1 rounded-xl bg-slate-900/92 border border-slate-700/70 backdrop-blur-md shadow-xl overflow-x-auto max-w-full"
@@ -1267,19 +1384,6 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 <Pen className="w-4 h-4" />
               </button>
 
-              {/* Compact Toggle to Re-Expand Hidden Laser / Drawing Options */}
-              {(isLaserActive || isDrawingToolActive) && toolOptionsHidden && (
-                <button
-                  type="button"
-                  onClick={() => setToolOptionsHidden(false)}
-                  className="w-7 h-8 sm:h-9 inline-flex items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer shrink-0"
-                  aria-label="Show tool options (O)"
-                  title={isLaserActive ? 'Show Laser Options (O)' : 'Show Drawing Options (O)'}
-                >
-                  <ChevronUp className="w-3.5 h-3.5" />
-                </button>
-              )}
-
               <span className="w-px h-4 bg-slate-700 mx-0.5 shrink-0" aria-hidden="true" />
 
               <button
@@ -1299,6 +1403,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 href={audienceUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={persistSyncSnapshot}
                 className={`relative w-8 h-8 sm:w-9 sm:h-9 inline-flex items-center justify-center rounded-lg transition-colors shrink-0 ${
                   syncedAudienceCount > 0
                     ? 'bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30'
