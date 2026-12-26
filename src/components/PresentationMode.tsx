@@ -29,8 +29,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { Deck, SlideTheme } from '../types/slideino';
-import { SlideFrame } from './SlideFrame';
+import { Deck, SlideInteractionPayload, SlideTheme } from '../types/slideino';
+import { SlideFrame, SlideFrameHandle } from './SlideFrame';
 import {
   ANNOTATION_COLORS,
   ANNOTATION_SIZES,
@@ -211,14 +211,28 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
     () => [nextSlide, prevSlide].filter((s): s is NonNullable<typeof s> => Boolean(s)),
     [nextSlide, prevSlide]
   );
+  const stageFrameRef = useRef<SlideFrameHandle>(null);
+  const displayedSlideIdRef = useRef<string>('');
+  const pendingInteractionsRef = useRef<Record<string, SlideInteractionPayload[]>>({});
   const [displayedSlide, setDisplayedSlide] = useState<{ id: string; fadeMs: number }>({
     id: '',
     fadeMs: 0,
   });
   const handleDisplayedSlideChange = useCallback((slideId: string, fadeMs: number) => {
+    displayedSlideIdRef.current = slideId;
     setDisplayedSlide((prev) =>
       prev.id === slideId && prev.fadeMs === fadeMs ? prev : { id: slideId, fadeMs }
     );
+    const queued = pendingInteractionsRef.current[slideId];
+    if (queued && queued.length > 0) {
+      delete pendingInteractionsRef.current[slideId];
+      for (let i = 0; i < queued.length; i++) {
+        stageFrameRef.current?.sendCommand({
+          type: 'slide-interaction',
+          interaction: queued[i],
+        });
+      }
+    }
   }, []);
   const annotationSlideId = displayedSlide.id;
   const currentAnnotations = useMemo(
@@ -471,6 +485,11 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
             if (byId !== -1) targetIdx = byId;
           }
           const clamped = Math.max(0, Math.min(currentSlides.length - 1, targetIdx));
+          const targetSlideId = currentSlides[clamped]?.id || '';
+          if (isAudienceMode && targetSlideId) {
+            const existing = pendingInteractionsRef.current[targetSlideId];
+            pendingInteractionsRef.current = existing ? { [targetSlideId]: existing } : {};
+          }
           setCurrentIndex(clamped);
           setBlackout(Boolean(msg.state.blackout));
           if (msg.state.annotationsBySlide) {
@@ -495,6 +514,21 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
             });
           } else {
             remoteLaserRef.current?.hide();
+          }
+          return;
+        }
+        if (msg.type === 'interaction' && isAudienceMode) {
+          if (msg.slideId === displayedSlideIdRef.current) {
+            stageFrameRef.current?.sendCommand({
+              type: 'slide-interaction',
+              interaction: msg.interaction,
+            });
+          } else if (msg.slideId === currentSlideIdRef.current) {
+            const list = pendingInteractionsRef.current[msg.slideId] || [];
+            if (list.length < 40) {
+              list.push(msg.interaction);
+              pendingInteractionsRef.current[msg.slideId] = list;
+            }
           }
         }
       },
@@ -529,6 +563,15 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
       syncBridgeRef.current = null;
     };
   }, [effectiveSyncId, viewRole, isAudienceMode]);
+
+  const handleSlideInteraction = useCallback((interaction: SlideInteractionPayload) => {
+    if (isAudienceMode || syncedAudienceCountRef.current === 0) return;
+    syncBridgeRef.current?.send({
+      type: 'interaction',
+      slideId: currentSlideIdRef.current,
+      interaction,
+    });
+  }, [isAudienceMode]);
 
   const handleLaserMove = useCallback((event: LaserMoveEvent) => {
     // Avoid allocating/posting high-frequency BroadcastChannel messages when no Audience Window is connected
@@ -891,6 +934,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
               </div>
             ) : (
               <SlideFrame
+                ref={stageFrameRef}
                 slide={currentSlide}
                 preloadSlides={preloadSlides}
                 theme={theme}
@@ -902,6 +946,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 overlay={annotationOverlay}
                 onForwardKey={handleKeyAction}
                 onDisplayedSlideChange={handleDisplayedSlideChange}
+                onSlideInteraction={isAudienceMode ? undefined : handleSlideInteraction}
               />
             )}
 

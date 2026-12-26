@@ -231,6 +231,11 @@ export interface ElementStylePatch {
   objectFit?: string;
 }
 
+export type SlideInteractionPayload =
+  | { kind: 'click'; path: string }
+  | { kind: 'value'; path: string; value?: string; checked?: boolean; selectedIndex?: number }
+  | { kind: 'toggle'; path: string; open: boolean };
+
 export type EditorCommand =
   | { type: 'select-element'; id: string | null; additive?: boolean }
   | { type: 'select-parent' }
@@ -245,4 +250,5 @@ export type EditorCommand =
   | { type: 'insert-element'; elementType: InsertElementType; imgSrc?: string; imgAlt?: string }
   | { type: 'set-slide-dir'; dir: 'ltr' | 'rtl' }
   | { type: 'set-snap'; enabled: boolean }
-  | { type: 'request-layers' };
+  | { type: 'request-layers' }
+  | { type: 'slide-interaction'; interaction: SlideInteractionPayload };

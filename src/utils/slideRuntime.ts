@@ -926,6 +926,8 @@ function buildRuntimeBootstrapScript(
       activateSlide();
     } else if (cmd.type === 'slide-deactivate') {
       deactivateSlide();
+    } else if (cmd.type === 'slide-interaction') {
+      __slReplayInteraction(cmd.interaction);
     }
   });
 
@@ -968,6 +970,177 @@ function buildRuntimeBootstrapScript(
     } else {
       window.addEventListener('keydown', handleKeyForward);
     }
+  }
+
+  var __slReplaying = false;
+  var __slInputTimer = null;
+
+  function __slCssEscape(str) {
+    if (window.CSS && typeof window.CSS.escape === 'function') {
+      return window.CSS.escape(str);
+    }
+    return String(str).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+  }
+
+  function __slBuildSelector(el) {
+    if (!el || el.nodeType !== 1 || !document.body) return '';
+    if (el === document.body) return 'body';
+    if (el === document.documentElement) return 'html';
+    if (el.id) {
+      var byId = '#' + __slCssEscape(el.id);
+      try {
+        if (document.querySelectorAll(byId).length === 1) return byId;
+      } catch (_) {}
+    }
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && depth < 14) {
+      if (cur.id) {
+        var ancId = '#' + __slCssEscape(cur.id);
+        try {
+          if (document.querySelectorAll(ancId).length === 1) {
+            parts.unshift(ancId);
+            return parts.join(' > ');
+          }
+        } catch (_) {}
+      }
+      var tag = (cur.tagName || '').toLowerCase();
+      if (!tag) break;
+      var index = 1;
+      var sib = cur.previousElementSibling;
+      while (sib) {
+        if ((sib.tagName || '').toLowerCase() === tag) index += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(tag + ':nth-of-type(' + index + ')');
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    parts.unshift('body');
+    return parts.join(' > ');
+  }
+
+  function __slResolveSelector(sel) {
+    if (!sel || typeof sel !== 'string') return null;
+    try {
+      return document.querySelector(sel);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function __slReplayInteraction(interaction) {
+    if (!interaction || typeof interaction !== 'object' || !interaction.path) return;
+    var target = __slResolveSelector(interaction.path);
+    if (!target) return;
+    __slReplaying = true;
+    try {
+      if (interaction.kind === 'click') {
+        var anchor = target.closest ? target.closest('a[href]') : null;
+        if (anchor) {
+          var href = anchor.getAttribute('href') || '';
+          var tgt = (anchor.getAttribute('target') || '').toLowerCase();
+          if (tgt === '_blank' || /^https?:\\/\\//i.test(href)) {
+            return;
+          }
+        }
+        if (typeof target.click === 'function') {
+          target.click();
+        } else {
+          target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        }
+      } else if (interaction.kind === 'value') {
+        var tag = (target.tagName || '').toLowerCase();
+        var type = ((target.getAttribute && target.getAttribute('type')) || '').toLowerCase();
+        if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+          target.checked = Boolean(interaction.checked);
+        } else if (tag === 'select' && typeof interaction.selectedIndex === 'number') {
+          target.selectedIndex = interaction.selectedIndex;
+        } else if ('value' in target && typeof interaction.value === 'string') {
+          var proto = tag === 'textarea'
+            ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)
+            : (window.HTMLInputElement && window.HTMLInputElement.prototype);
+          var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (desc && typeof desc.set === 'function') {
+            desc.set.call(target, interaction.value);
+          } else {
+            target.value = interaction.value;
+          }
+        }
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (interaction.kind === 'toggle') {
+        if ((target.tagName || '').toLowerCase() === 'details') {
+          target.open = Boolean(interaction.open);
+        }
+      }
+    } catch (_) {
+    } finally {
+      __slReplaying = false;
+    }
+  }
+
+  if (!IS_THUMBNAIL && !EDIT_MODE) {
+    var emitValueInteraction = function(el) {
+      var path = __slBuildSelector(el);
+      if (!path) return;
+      var tag = (el.tagName || '').toLowerCase();
+      var type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+      var payload = { kind: 'value', path: path };
+      if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+        payload.checked = Boolean(el.checked);
+      } else if (tag === 'select') {
+        payload.selectedIndex = el.selectedIndex;
+        payload.value = String(el.value || '');
+      } else {
+        payload.value = String(el.value || '');
+      }
+      postHost('slide-interaction', payload);
+    };
+
+    document.addEventListener('click', function(e) {
+      if (!e.isTrusted || __slReplaying) return;
+      var el = e.target;
+      if (!el || el.nodeType !== 1) return;
+      var path = __slBuildSelector(el);
+      if (!path) return;
+      postHost('slide-interaction', { kind: 'click', path: path });
+    }, true);
+
+    document.addEventListener('change', function(e) {
+      if (!e.isTrusted || __slReplaying) return;
+      var el = e.target;
+      if (!el || el.nodeType !== 1) return;
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return;
+      if (__slInputTimer) { clearTimeout(__slInputTimer); __slInputTimer = null; }
+      emitValueInteraction(el);
+    }, true);
+
+    document.addEventListener('input', function(e) {
+      if (!e.isTrusted || __slReplaying) return;
+      var el = e.target;
+      if (!el || el.nodeType !== 1) return;
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag !== 'input' && tag !== 'textarea') return;
+      var type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+      if (type === 'checkbox' || type === 'radio') return;
+      if (__slInputTimer) clearTimeout(__slInputTimer);
+      __slInputTimer = setTimeout(function() {
+        __slInputTimer = null;
+        emitValueInteraction(el);
+      }, 40);
+    }, true);
+
+    document.addEventListener('toggle', function(e) {
+      if (__slReplaying) return;
+      var el = e.target;
+      if (!el || el.nodeType !== 1 || (el.tagName || '').toLowerCase() !== 'details') return;
+      var path = __slBuildSelector(el);
+      if (!path) return;
+      postHost('slide-interaction', { kind: 'toggle', path: path, open: Boolean(el.open) });
+    }, true);
   }
 
   function hydrateLibraries() {

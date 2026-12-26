@@ -150,6 +150,7 @@ export async function exportStandalonePresentationHtml(
 
     compiledSlides.push({
       id: slide.id,
+      instanceId: `export-${idx}`,
       title: slide.title,
       notes: options.includePresenterTools ? slide.notes || '' : '',
       transition: slide.transition || deck.defaultTransition || 'fade',
@@ -825,6 +826,44 @@ export async function exportStandalonePresentationHtml(
     var hasInitialSlide = Boolean(hashMatch);
     var audienceRendered = !isAudienceMode;
     var audienceWaitTimer = null;
+    var audienceSlideReady = false;
+    var pendingInteractions = { slideId: '', list: [] };
+
+    function hasAudiencePeer() {
+      var now = Date.now();
+      var keys = Object.keys(syncPeers);
+      for (var i = 0; i < keys.length; i++) {
+        var peer = syncPeers[keys[i]];
+        if (peer && peer.role === 'audience' && now - peer.lastSeen <= 5500) return true;
+      }
+      return false;
+    }
+
+    function replayInteractionInFrame(interaction) {
+      try {
+        if (!frame || !frame.contentWindow || !interaction) return;
+        var instId = slides[index] ? slides[index].instanceId : '';
+        if (!instId) return;
+        frame.contentWindow.postMessage({
+          source: 'slideino-host',
+          instanceId: instId,
+          command: { type: 'slide-interaction', interaction: interaction }
+        }, '*');
+      } catch (_) {}
+    }
+
+    function flushPendingInteractions() {
+      var sid = getCurrentSlideId();
+      if (pendingInteractions.slideId !== sid || pendingInteractions.list.length === 0) {
+        pendingInteractions = { slideId: sid, list: [] };
+        return;
+      }
+      var list = pendingInteractions.list;
+      pendingInteractions = { slideId: sid, list: [] };
+      for (var i = 0; i < list.length; i++) {
+        replayInteractionInFrame(list[i]);
+      }
+    }
 
     function saveSyncSnapshot() {
       if (isAudienceMode) return;
@@ -1633,6 +1672,11 @@ export async function exportStandalonePresentationHtml(
       }
 
       layout();
+      audienceSlideReady = false;
+      var curSlideId = getCurrentSlideId();
+      if (pendingInteractions.slideId !== curSlideId) {
+        pendingInteractions = { slideId: curSlideId, list: [] };
+      }
       frame.srcdoc = composeSlideDoc(slide.doc);
 
       var numStr = (index + 1 < 10 ? '0' : '') + (index + 1) + ' / ' + (slides.length < 10 ? '0' : '') + slides.length;
@@ -1935,6 +1979,19 @@ export async function exportStandalonePresentationHtml(
             remoteActiveLaserStroke.releasedAt = performance.now();
             remoteActiveLaserStroke = null;
             ensureLaserLoop();
+          }
+          return;
+        }
+      }
+      if (p.type === 'interaction' && isAudienceMode && p.interaction) {
+        if (p.slideId === getCurrentSlideId() && audienceSlideReady) {
+          replayInteractionInFrame(p.interaction);
+        } else {
+          if (pendingInteractions.slideId !== p.slideId) {
+            pendingInteractions = { slideId: p.slideId, list: [] };
+          }
+          if (pendingInteractions.list.length < 40) {
+            pendingInteractions.list.push(p.interaction);
           }
         }
       }
@@ -2255,8 +2312,22 @@ export async function exportStandalonePresentationHtml(
         }
         return;
       }
+      if (e.data.type === 'slide-ready') {
+        audienceSlideReady = true;
+        if (isAudienceMode) flushPendingInteractions();
+        return;
+      }
       if (e.data.type === 'keydown' && e.data.payload && typeof e.data.payload.key === 'string') {
         handleKey(e.data.payload.key);
+        return;
+      }
+      if (!isAudienceMode && e.data.type === 'slide-interaction' && e.data.payload && typeof e.data.payload.path === 'string') {
+        if (!hasAudiencePeer()) return;
+        sendSync({
+          type: 'interaction',
+          slideId: getCurrentSlideId(),
+          interaction: e.data.payload
+        }, Boolean(syncBc));
       }
     });
 

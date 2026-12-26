@@ -19,6 +19,7 @@ import {
   MultiSelectionSummary,
   SelectedElementInfo,
   Slide,
+  SlideInteractionPayload,
   SlideLayerItem,
   SlideTheme,
 } from '../types/slideino';
@@ -60,6 +61,7 @@ interface SlideFrameProps {
   onEditorUndo?: () => void;
   onEditorRedo?: () => void;
   onDisplayedSlideChange?: (slideId: string, transitionMs: number) => void;
+  onSlideInteraction?: (interaction: SlideInteractionPayload) => void;
   overlay?: React.ReactNode;
   className?: string;
 }
@@ -251,6 +253,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onEditorUndo,
       onEditorRedo,
       onDisplayedSlideChange,
+      onSlideInteraction,
       overlay,
       className = '',
     },
@@ -290,6 +293,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onEditorUndo,
       onEditorRedo,
       onDisplayedSlideChange,
+      onSlideInteraction,
     });
     callbacksRef.current = {
       onForwardKey,
@@ -299,6 +303,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       onEditorUndo,
       onEditorRedo,
       onDisplayedSlideChange,
+      onSlideInteraction,
     };
 
     const staticAutoDims = useMemo(
@@ -1295,6 +1300,14 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
             cb.onEditorUndo();
           } else if (data.type === 'editor-redo' && cb.onEditorRedo) {
             cb.onEditorRedo();
+          } else if (
+            data.type === 'slide-interaction' &&
+            cb.onSlideInteraction &&
+            data.payload &&
+            typeof data.payload === 'object' &&
+            typeof data.payload.path === 'string'
+          ) {
+            cb.onSlideInteraction(data.payload as SlideInteractionPayload);
           }
           return;
         }

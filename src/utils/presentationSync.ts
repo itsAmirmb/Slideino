@@ -1,4 +1,5 @@
 import { AnnotationStroke } from '../components/PresentationAnnotationLayer';
+import { SlideInteractionPayload } from '../types/slideino';
 
 export type SyncWindowRole = 'presenter' | 'audience';
 
@@ -27,7 +28,8 @@ export type SyncMessagePayload =
   | { type: 'ping'; role: SyncWindowRole }
   | { type: 'pong'; role: SyncWindowRole }
   | { type: 'state'; state: SyncPresentationState; requestAck?: boolean }
-  | { type: 'laser'; laser: SyncLaserPayload };
+  | { type: 'laser'; laser: SyncLaserPayload }
+  | { type: 'interaction'; slideId: string; interaction: SlideInteractionPayload };
 
 interface SyncEnvelope {
   channel: string;
@@ -275,6 +277,7 @@ export function createPresentationSyncBridge(
     // Write localStorage fallback for environments where BroadcastChannel doesn't cross contexts
     if (!sendOpts?.skipStorageFallback) {
       const now = Date.now();
+      if (payload.type === 'interaction' && bc) return;
       if (payload.type === 'laser') {
         if (bc) return; // Keep high-frequency laser off localStorage when BroadcastChannel works
         const isLifecycleEdge =
