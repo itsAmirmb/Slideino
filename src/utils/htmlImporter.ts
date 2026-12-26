@@ -15,7 +15,9 @@ export interface ParsedImportResult {
   slides: Slide[];
   detectedTitle?: string;
   sharedCss?: string;
+  sharedAssets?: Record<string, string>;
   deduplicatedFontCount?: number;
+  deduplicatedAssetCount?: number;
   savedBytes?: number;
   mode: 'multi-slide' | 'single-slide';
   sourceFormat?:
@@ -218,6 +220,28 @@ export function mergeSharedCss(existing?: string, incoming?: string): string | u
   const { sharedCss } = finalizeFontFacePool(pool);
   const merged = [sharedCss, remainder].filter(Boolean).join('\n').trim();
   return merged || undefined;
+}
+
+function hashSharedAsset(prefix: 'sc' | 'st', content: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < content.length; i++) {
+    const c = content.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${prefix}_${content.length.toString(36)}_${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
+export function mergeSharedAssets(
+  existing?: Record<string, string>,
+  incoming?: Record<string, string>
+): Record<string, string> | undefined {
+  if (!existing && !incoming) return undefined;
+  const merged: Record<string, string> = { ...(existing || {}), ...(incoming || {}) };
+  return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 function extractDataHtmlFromSrc(src: string): string | null {
@@ -624,6 +648,77 @@ export function parseImportedHtml(rawInput: string): ParsedImportResult {
             }
           });
 
+          // Deduplicate large inline scripts (>= 4 KB) and stylesheets (>= 16 KB) across multi-slide
+          // standalone Reveal.js decks (e.g. Vite single-file bundles) so localStorage stays compact.
+          const sharedAssetsMap: Record<string, string> = {};
+          let assetSavedBytes = 0;
+          let deduplicatedAssetCount = 0;
+          if (flattenedSections.length > 1) {
+            shellDoc.querySelectorAll('script').forEach((scriptEl) => {
+              if (scriptEl.getAttribute('src')?.trim()) return;
+              const code = scriptEl.textContent || '';
+              if (code.length < 4096) return;
+              const key = hashSharedAsset('sc', code);
+              sharedAssetsMap[key] = code;
+              scriptEl.setAttribute('data-slideino-shared-asset', key);
+              scriptEl.textContent = '';
+              assetSavedBytes += code.length * (flattenedSections.length - 1);
+              deduplicatedAssetCount += 1;
+            });
+
+            shellDoc.querySelectorAll('style').forEach((styleEl) => {
+              const cssText = styleEl.textContent || '';
+              if (cssText.length < 16384) return;
+              const key = hashSharedAsset('st', cssText);
+              sharedAssetsMap[key] = cssText;
+              styleEl.setAttribute('data-slideino-shared-asset', key);
+              styleEl.textContent = '';
+              assetSavedBytes += cssText.length * (flattenedSections.length - 1);
+              deduplicatedAssetCount += 1;
+            });
+          }
+
+          // Collect IDs present in each slide section so bundled scripts that query sibling slides'
+          // DOM nodes (e.g. SVG builders or chart mount points) at startup never hit null.
+          const sectionIdEntries = flattenedSections.map((sec) => {
+            const ids = new Map<string, string>();
+            if (sec.id) ids.set(sec.id, sec.tagName.toLowerCase());
+            sec.querySelectorAll('[id]').forEach((el) => {
+              const idVal = el.id?.trim();
+              if (idVal && !ids.has(idVal)) {
+                ids.set(idVal, el.tagName.toLowerCase());
+              }
+            });
+            return ids;
+          });
+          const allSectionIds = new Map<string, string>();
+          for (const ids of sectionIdEntries) {
+            for (const [idVal, tag] of ids.entries()) {
+              if (!allSectionIds.has(idVal)) allSectionIds.set(idVal, tag);
+            }
+          }
+          const shellOutsideIds = new Set<string>();
+          if (shellDoc.body) {
+            shellDoc.body.querySelectorAll('[id]').forEach((el) => {
+              const slidesContainer = shellDoc.querySelector('.reveal .slides, .reveal > .slides');
+              if (slidesContainer && slidesContainer.contains(el)) return;
+              if (el.id?.trim()) shellOutsideIds.add(el.id.trim());
+            });
+          }
+
+          const hasInlineBundledModule =
+            flattenedSections.length > 1 &&
+            Array.from(shellDoc.querySelectorAll('script')).some((scriptEl) => {
+              if (scriptEl.getAttribute('src')?.trim()) return false;
+              const type = (scriptEl.getAttribute('type') || '').toLowerCase();
+              const key = scriptEl.getAttribute('data-slideino-shared-asset');
+              const code = key ? sharedAssetsMap[key] || '' : scriptEl.textContent || '';
+              return (
+                type === 'module' ||
+                (code.length > 4096 && /\bquerySelector\s*\(\s*[`'"](#)/i.test(code))
+              );
+            });
+
           shellDoc.documentElement.setAttribute('data-slideino-reveal-single', 'true');
           if (stageDims) {
             const stageVal = `${stageDims.width}x${stageDims.height}`;
@@ -649,6 +744,37 @@ export function parseImportedHtml(rawInput: string): ParsedImportResult {
               shellSlidesRoot.innerHTML = '';
               shellSlidesRoot.appendChild(shellDoc.importNode(clone, true));
             }
+
+            // Refresh hidden sibling ID stubs so single-slide bundled scripts run without null crashes
+            shellDoc
+              .querySelectorAll('[data-slideino-stub-pool="true"]')
+              .forEach((el) => el.remove());
+            if (hasInlineBundledModule && shellDoc.body && allSectionIds.size > 0) {
+              const currentIds = sectionIdEntries[idx];
+              const missingEntries: Array<[string, string]> = [];
+              for (const [idVal, tag] of allSectionIds.entries()) {
+                if (!currentIds.has(idVal) && !shellOutsideIds.has(idVal)) {
+                  missingEntries.push([idVal, tag]);
+                }
+              }
+              if (missingEntries.length > 0) {
+                const stubPool = shellDoc.createElement('div');
+                stubPool.setAttribute('hidden', '');
+                stubPool.setAttribute('aria-hidden', 'true');
+                stubPool.setAttribute('data-slideino-stub-pool', 'true');
+                for (const [idVal, tag] of missingEntries) {
+                  const safeTag = /^[a-z][a-z0-9-]*$/i.test(tag) ? tag : 'div';
+                  const stub =
+                    safeTag === 'svg'
+                      ? shellDoc.createElementNS('http://www.w3.org/2000/svg', 'svg')
+                      : shellDoc.createElement(safeTag);
+                  stub.setAttribute('id', idVal);
+                  stubPool.appendChild(stub);
+                }
+                shellDoc.body.appendChild(stubPool);
+              }
+            }
+
             if (shellDoc.head) {
               let titleEl = shellDoc.head.querySelector('title');
               if (!titleEl) {
@@ -673,11 +799,16 @@ export function parseImportedHtml(rawInput: string): ParsedImportResult {
 
           const { sharedCss, uniqueCount, savedBytes } =
             finalizeFontFacePool(standaloneFontPool);
+          const sharedAssets =
+            Object.keys(sharedAssetsMap).length > 0 ? sharedAssetsMap : undefined;
+          const totalSavedBytes = savedBytes + assetSavedBytes;
           return {
             detectedTitle,
             sharedCss: sharedCss || undefined,
+            sharedAssets,
             deduplicatedFontCount: uniqueCount || undefined,
-            savedBytes: savedBytes || undefined,
+            deduplicatedAssetCount: deduplicatedAssetCount || undefined,
+            savedBytes: totalSavedBytes || undefined,
             mode: revealSlides.length > 1 ? 'multi-slide' : 'single-slide',
             sourceFormat: 'revealjs',
             slides: revealSlides,
@@ -1175,6 +1306,7 @@ export function exportStandaloneHtml(deck: Deck, theme: SlideTheme, origin: stri
         libraries: deck.libraries,
         customResources: deck.customResources,
         sharedCss: deck.sharedCss,
+        sharedAssets: deck.sharedAssets,
         instanceId: `export-${idx}`,
         origin,
         isThumbnail: false,

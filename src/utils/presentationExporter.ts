@@ -145,7 +145,7 @@ export async function exportStandalonePresentationHtml(
       Boolean(slide.standalone) || /<!doctype\s+html|<html[\s>]/i.test(slide.html || '');
     const resolvedBg =
       slide.backgroundOverride?.trim() ||
-      (isStandaloneSlide ? detectStandaloneBackdrop(slide.html, slide.css) : null) ||
+      (isStandaloneSlide ? detectStandaloneBackdrop(slide.html, slide.css, deck.sharedAssets) : null) ||
       theme.tokens.bg;
 
     compiledSlides.push({
@@ -167,6 +167,7 @@ export async function exportStandalonePresentationHtml(
     dims,
     options,
     sharedCss: inlinedSharedCss.replace(/<\/style/gi, '<\\/style'),
+    sharedAssets: deck.sharedAssets || null,
     slides: compiledSlides,
   };
 
@@ -880,14 +881,30 @@ export async function exportStandalonePresentationHtml(
     var noteFontSize = 16;
     var activeDims = { width: DECK.dims.width || 1280, height: DECK.dims.height || 720 };
 
-    // Deduplicated sharedCss injector (keeps file compact while preserving all fonts & shared styles)
+    // Deduplicated sharedCss + sharedAssets injector (keeps exported file compact)
     function composeSlideDoc(rawDoc) {
-      if (!DECK.sharedCss) return rawDoc;
-      var tag = '<style data-slideino-shared="true">' + DECK.sharedCss + '</style>';
-      if (/<head[^>]*>/i.test(rawDoc)) {
-        return rawDoc.replace(/<head[^>]*>/i, function(m) { return m + '\\n' + tag; });
+      var doc = rawDoc;
+      if (DECK.sharedAssets && doc.indexOf('data-slideino-shared-asset') !== -1) {
+        doc = doc.replace(
+          /<(script|style)\\b([^>]*?)\\sdata-slideino-shared-asset\\s*=\\s*["']([^"']+)["']([^>]*)>[\\s\\S]*?<\\/\\1>/gi,
+          function(full, tag, before, key, after) {
+            var asset = DECK.sharedAssets[key];
+            if (typeof asset !== 'string') return full;
+            var body = tag.toLowerCase() === 'style'
+              ? asset.replace(/<\\/style/gi, '<\\\\/style')
+              : asset;
+            return '<' + tag + before + after + '>' + body + '</' + tag + '>';
+          }
+        );
       }
-      return tag + '\\n' + rawDoc;
+      if (!DECK.sharedCss) return doc;
+      var tag = '<style data-slideino-shared="true">' + DECK.sharedCss + '</style>';
+      var headMatch = /<head[^>]*>/i.exec(doc);
+      if (headMatch) {
+        var insertAt = headMatch.index + headMatch[0].length;
+        return doc.slice(0, insertAt) + '\\n' + tag + doc.slice(insertAt);
+      }
+      return tag + '\\n' + doc;
     }
 
     // Isolated Presenter Timer (zero stage re-renders)

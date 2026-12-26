@@ -11,7 +11,7 @@ import {
 } from './types/slideino';
 import { DEFAULT_LIBRARIES } from './data/libraries';
 import { SLIDE_TEMPLATES } from './data/starterDeck';
-import { mergeSharedCss } from './utils/htmlImporter';
+import { mergeSharedAssets, mergeSharedCss } from './utils/htmlImporter';
 import { PresentationExportOptions } from './utils/presentationExporter';
 import { detectSlideStaticDimensions } from './utils/slideRuntime';
 import {
@@ -274,7 +274,13 @@ export default function App() {
   );
 
   const handleImportSlides = useCallback(
-    (slides: Slide[], target: 'append' | 'new-deck', title?: string, sharedCss?: string) => {
+    (
+      slides: Slide[],
+      target: 'append' | 'new-deck',
+      title?: string,
+      sharedCss?: string,
+      sharedAssets?: Record<string, string>
+    ) => {
       const hasOversizedSlide = slides.some((s) => {
         const detected = detectSlideStaticDimensions(s.html, s.css);
         return Boolean(detected && (detected.width > 1280 || detected.height > 720));
@@ -291,6 +297,7 @@ export default function App() {
           libraries: { ...activeDeck.libraries },
           customResources: [],
           sharedCss,
+          sharedAssets,
           slides,
           snapshots: [],
           updatedAt: new Date().toISOString(),
@@ -308,6 +315,7 @@ export default function App() {
         ...d,
         aspectRatio: hasOversizedSlide && d.aspectRatio === '16:9' ? 'auto' : d.aspectRatio,
         sharedCss: mergeSharedCss(d.sharedCss, sharedCss),
+        sharedAssets: mergeSharedAssets(d.sharedAssets, sharedAssets),
         updatedAt: new Date().toISOString(),
         slides: [...d.slides, ...slides],
       }));
@@ -513,6 +521,7 @@ export default function App() {
             themeId: d.themeId,
             libraries: { ...d.libraries },
             sharedCss: d.sharedCss,
+            sharedAssets: d.sharedAssets,
             slides: d.slides.map((s) => ({ ...s })),
           },
           ...d.snapshots,
@@ -532,6 +541,7 @@ export default function App() {
         themeId: snap.themeId,
         libraries: { ...snap.libraries },
         sharedCss: snap.sharedCss ?? d.sharedCss,
+        sharedAssets: snap.sharedAssets ?? d.sharedAssets,
         slides: snap.slides.map((s) => ({ ...s })),
         updatedAt: new Date().toISOString(),
       }));

@@ -34,7 +34,8 @@ interface ImportModalProps {
     slides: Slide[],
     target: 'append' | 'new-deck',
     title?: string,
-    sharedCss?: string
+    sharedCss?: string,
+    sharedAssets?: Record<string, string>
   ) => void;
 }
 
@@ -258,7 +259,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       activeParsed.slides,
       importTarget,
       activeParsed.detectedTitle,
-      activeParsed.sharedCss
+      activeParsed.sharedCss,
+      activeParsed.sharedAssets
     );
     setRawHtml('');
     setUploadedImport(null);
@@ -467,8 +469,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
                 {uploadedImport.result.savedBytes && uploadedImport.result.savedBytes > 50_000 && (
                   <div className="px-3 py-2 rounded-md bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/80 text-[11px] text-blue-800 dark:text-blue-200">
-                    Deduplicated {uploadedImport.result.deduplicatedFontCount || 'shared'} embedded font faces into deck-level CSS (saved{' '}
-                    {formatBytes(uploadedImport.result.savedBytes)} for fast editing and local storage).
+                    Deduplicated{' '}
+                    {uploadedImport.result.deduplicatedFontCount
+                      ? `${uploadedImport.result.deduplicatedFontCount} embedded font faces`
+                      : ''}
+                    {uploadedImport.result.deduplicatedFontCount && uploadedImport.result.deduplicatedAssetCount
+                      ? ' and '
+                      : ''}
+                    {uploadedImport.result.deduplicatedAssetCount
+                      ? `${uploadedImport.result.deduplicatedAssetCount} shared bundle${uploadedImport.result.deduplicatedAssetCount === 1 ? '' : 's'}`
+                      : ''}{' '}
+                    into deck-level storage (saved {formatBytes(uploadedImport.result.savedBytes)} for fast editing and local storage).
                   </div>
                 )}
 

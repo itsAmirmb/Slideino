@@ -14,6 +14,7 @@ export interface BuildSlideOptions {
   libraries: LibraryConfig;
   customResources: CustomResource[];
   sharedCss?: string;
+  sharedAssets?: Record<string, string>;
   instanceId: string;
   origin: string;
   isThumbnail?: boolean;
@@ -123,6 +124,119 @@ function escapeStyleClose(css: string): string {
   return css.replace(/<\/style/gi, '<\\/style');
 }
 
+/**
+ * Expands `<script|style data-slideino-shared-asset="key">` placeholders back into
+ * full inline tags using the deck-level deduplicated `sharedAssets` map.
+ */
+export function expandSharedAssets(
+  html: string,
+  sharedAssets?: Record<string, string>
+): string {
+  if (!html || !sharedAssets || !html.includes('data-slideino-shared-asset')) {
+    return html;
+  }
+  return html.replace(
+    /<(script|style)\b([^>]*?)\sdata-slideino-shared-asset\s*=\s*["']([^"']+)["']([^>]*)>[\s\S]*?<\/\1>/gi,
+    (full, tag: string, before: string, key: string, after: string) => {
+      const asset = sharedAssets[key];
+      if (typeof asset !== 'string') return full;
+      const content = tag.toLowerCase() === 'style' ? escapeStyleClose(asset) : asset;
+      return `<${tag}${before}${after}>${content}</${tag}>`;
+    }
+  );
+}
+
+/**
+ * Finds the start and end indices of a real HTML document tag (`html`, `head`, `body`),
+ * skipping HTML comments and raw `<script>` / `<style>` bodies (critical for bundled
+ * Reveal.js decks whose speaker-notes plugin embeds `</head>`/`</body>` inside JS strings).
+ */
+function findHtmlDocumentTag(
+  html: string,
+  tagName: 'html' | 'head' | 'body',
+  isClosing: boolean
+): { start: number; end: number } | null {
+  const len = html.length;
+  const target = tagName.toLowerCase();
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) return null;
+
+    // Skip HTML comments
+    if (html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4);
+      i = commentEnd === -1 ? len : commentEnd + 3;
+      continue;
+    }
+
+    // Parse tag start
+    let pos = lt + 1;
+    let closing = false;
+    if (html[pos] === '/') {
+      closing = true;
+      pos += 1;
+    }
+
+    let nameEnd = pos;
+    while (nameEnd < len) {
+      const ch = html.charCodeAt(nameEnd);
+      const isAlphaNum =
+        (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) ||
+        (ch >= 48 && ch <= 57) ||
+        ch === 45;
+      if (!isAlphaNum) break;
+      nameEnd += 1;
+    }
+    const name = html.slice(pos, nameEnd).toLowerCase();
+    if (!name) {
+      i = lt + 1;
+      continue;
+    }
+
+    // Find end of opening/closing tag respecting quoted attribute values
+    let gt = nameEnd;
+    let quote = '';
+    while (gt < len) {
+      const c = html[gt];
+      if (quote) {
+        if (c === quote) quote = '';
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '>') {
+        break;
+      }
+      gt += 1;
+    }
+    if (gt >= len) return null;
+
+    if (name === target && closing === isClosing) {
+      return { start: lt, end: gt + 1 };
+    }
+
+    // Skip raw text content of <script> and <style> elements
+    if (!closing && (name === 'script' || name === 'style')) {
+      const closeRe = new RegExp(`</${name}\\s*>`, 'gi');
+      closeRe.lastIndex = gt + 1;
+      const closeMatch = closeRe.exec(html);
+      i = closeMatch ? closeMatch.index + closeMatch[0].length : len;
+      continue;
+    }
+
+    i = gt + 1;
+  }
+
+  return null;
+}
+
+function stripRawStyleAndScriptBodies(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+}
+
 function stripConflictingMetaTags(html: string): string {
   return html.replace(
     /<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi,
@@ -227,15 +341,22 @@ function detectUsedLibraries(
     !isStandalone &&
     (/<canvas\b/i.test(html) || /\bnew\s+Chart\s*\(|\bChart\s*\.\s*(?:register|defaults|getChart)\b/.test(html));
 
+  const hasBundledModule =
+    isStandalone && /<script\b[^>]*type\s*=\s*["']module["'][^>]*>[\s\S]{10000,}/i.test(html);
+
   const usesLucide =
     libraries.lucide &&
     (/data-lucide\s*=/i.test(html) || /\blucide\s*\.\s*createIcons\b/.test(html)) &&
-    (!isStandalone || !/<script[^>]+lucide/i.test(html));
+    (!isStandalone ||
+      (!/<script[^>]+lucide/i.test(html) &&
+        (!hasBundledModule || /\blucide\s*\.\s*createIcons\b/.test(html))));
 
   const usesGsap =
     libraries.gsap &&
     /\bgsap\s*\.|\bScrollTrigger\b/.test(html) &&
-    (!isStandalone || !/<script[^>]+gsap/i.test(html));
+    (!isStandalone ||
+      (!/<script[^>]+gsap/i.test(html) &&
+        (!hasBundledModule || /\b(?:window\.)?gsap\.(?:to|from|fromTo|timeline)\b/.test(html))));
 
   const usesFontAwesome =
     libraries.fontawesome &&
@@ -668,6 +789,8 @@ html[data-slideino-reveal-single="true"] #toolbar,
 html[data-slideino-reveal-single="true"] #progress,
 html[data-slideino-reveal-single="true"] #overview,
 html[data-slideino-reveal-single="true"] #rotate,
+html[data-slideino-reveal-single="true"] body > .hud,
+html[data-slideino-reveal-single="true"] [data-slideino-stub-pool="true"],
 html[data-slideino-reveal-single="true"] .reveal > .controls,
 html[data-slideino-reveal-single="true"] .reveal > .progress,
 html[data-slideino-reveal-single="true"] .reveal > .slide-number,
@@ -1343,6 +1466,7 @@ export function buildSlideDocument(options: BuildSlideOptions): string {
     libraries,
     customResources,
     sharedCss,
+    sharedAssets,
     instanceId,
     origin,
     isThumbnail = false,
@@ -1353,8 +1477,9 @@ export function buildSlideDocument(options: BuildSlideOptions): string {
     preloadPaused = false,
   } = options;
 
+  const expandedHtml = expandSharedAssets(slide.html || '', sharedAssets);
   const processedHtml = resolveLocalAssetPaths(
-    stripConflictingMetaTags(slide.html || ''),
+    stripConflictingMetaTags(expandedHtml),
     origin
   );
 
@@ -1428,8 +1553,13 @@ export function buildSlideDocument(options: BuildSlideOptions): string {
 
   if (isFullDocument) {
     let doc = processedHtml;
-    if (isSingleReveal && !/data-slideino-reveal-single\s*=\s*["']true["']/i.test(doc)) {
-      doc = doc.replace(/<html([^>]*)>/i, '<html$1 data-slideino-reveal-single="true">');
+    const htmlOpen = findHtmlDocumentTag(doc, 'html', false);
+    if (isSingleReveal && htmlOpen) {
+      const openTag = doc.slice(htmlOpen.start, htmlOpen.end);
+      if (!/data-slideino-reveal-single\s*=\s*["']true["']/i.test(openTag)) {
+        const nextOpen = openTag.replace(/>$/, ' data-slideino-reveal-single="true">');
+        doc = `${doc.slice(0, htmlOpen.start)}${nextOpen}${doc.slice(htmlOpen.end)}`;
+      }
     }
     const basePrefix = [
       paintGateTags,
@@ -1455,29 +1585,44 @@ export function buildSlideDocument(options: BuildSlideOptions): string {
       .join('\n');
 
     // Inject paint gate + shim + tokens + shared fonts at the beginning of <head> so the slide's own styles take priority
-    if (/<head[^>]*>/i.test(doc)) {
-      doc = doc.replace(/<head[^>]*>/i, (match) => `${match}\n${basePrefix}`);
-    } else if (/<html[^>]*>/i.test(doc)) {
-      doc = doc.replace(/<html[^>]*>/i, (match) => `${match}\n<head>\n${basePrefix}`);
-      if (!/<\/head>/i.test(doc) && /<body[\s>]/i.test(doc)) {
-        doc = doc.replace(/<body/i, `</head>\n<body`);
+    const headOpen = findHtmlDocumentTag(doc, 'head', false);
+    if (headOpen) {
+      doc = `${doc.slice(0, headOpen.end)}\n${basePrefix}${doc.slice(headOpen.end)}`;
+    } else {
+      const htmlTag = findHtmlDocumentTag(doc, 'html', false);
+      if (htmlTag) {
+        const closeHeadNeeded =
+          !findHtmlDocumentTag(doc, 'head', true) && Boolean(findHtmlDocumentTag(doc, 'body', false));
+        doc = `${doc.slice(0, htmlTag.end)}\n<head>\n${basePrefix}${doc.slice(htmlTag.end)}`;
+        if (closeHeadNeeded) {
+          const bodyOpenNow = findHtmlDocumentTag(doc, 'body', false);
+          if (bodyOpenNow) {
+            doc = `${doc.slice(0, bodyOpenNow.start)}</head>\n${doc.slice(bodyOpenNow.start)}`;
+          }
+        }
+      } else {
+        doc = `${basePrefix}\n${doc}`;
       }
-    } else {
-      doc = `${basePrefix}\n${doc}`;
     }
 
-    // Inject user overrides & custom resources at the end of </head>
-    if (/<\/head>/i.test(doc)) {
-      doc = doc.replace(/<\/head>/i, `${overrideSuffix}\n</head>`);
-    } else if (/<body[\s>]/i.test(doc)) {
-      doc = doc.replace(/<body/i, `${overrideSuffix}\n<body`);
+    // Inject user overrides & custom resources at the end of </head> (skipping <script>/<style> bodies!)
+    const headClose = findHtmlDocumentTag(doc, 'head', true);
+    if (headClose) {
+      doc = `${doc.slice(0, headClose.start)}${overrideSuffix}\n${doc.slice(headClose.start)}`;
     } else {
-      doc = `${overrideSuffix}\n${doc}`;
+      const bodyOpen = findHtmlDocumentTag(doc, 'body', false);
+      if (bodyOpen) {
+        doc = `${doc.slice(0, bodyOpen.start)}${overrideSuffix}\n${doc.slice(bodyOpen.start)}`;
+      } else {
+        doc = `${overrideSuffix}\n${doc}`;
+      }
     }
 
+    // Inject runtime bootstrap & visual editor before the real </body> (skipping <script>/<style> bodies!)
     const bodySuffix = [runtimeScript, visualEditorScript].filter(Boolean).join('\n');
-    if (/<\/body>/i.test(doc)) {
-      doc = doc.replace(/<\/body>/i, `${bodySuffix}\n</body>`);
+    const bodyClose = findHtmlDocumentTag(doc, 'body', true);
+    if (bodyClose) {
+      doc = `${doc.slice(0, bodyClose.start)}${bodySuffix}\n${doc.slice(bodyClose.start)}`;
     } else {
       doc = `${doc}\n${bodySuffix}`;
     }
@@ -1528,8 +1673,15 @@ const TAILWIND_BG_MAP: Record<string, string> = {
  * Infers the primary background color of a standalone HTML slide so the host
  * stage backdrop matches the slide immediately before first reveal (zero white flash).
  */
-export function detectStandaloneBackdrop(html: string, css?: string): string | null {
-  const source = `${css || ''}\n${html || ''}`;
+export function detectStandaloneBackdrop(
+  html: string,
+  css?: string,
+  sharedAssets?: Record<string, string>
+): string | null {
+  const expanded = expandSharedAssets(html || '', sharedAssets);
+  // Strip <script> bodies so embedded templates (e.g. Reveal speaker-notes popup CSS) never pollute backdrop detection
+  const cleanedHtml = stripRawStyleAndScriptBodies(expanded);
+  const source = `${css || ''}\n${cleanedHtml}`;
   if (!source.trim()) return null;
 
   // 1. Check direct html/body background rule

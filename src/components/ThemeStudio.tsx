@@ -244,6 +244,7 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({
                   libraries={deck.libraries}
                   customResources={deck.customResources}
                   sharedCss={deck.sharedCss}
+                  sharedAssets={deck.sharedAssets}
                   aspectRatio="16:9"
                   isThumbnail
                 />

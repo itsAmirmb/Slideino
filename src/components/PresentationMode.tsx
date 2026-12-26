@@ -724,6 +724,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                 libraries={deck.libraries}
                 customResources={deck.customResources}
                 sharedCss={deck.sharedCss}
+                sharedAssets={deck.sharedAssets}
                 aspectRatio={deck.aspectRatio}
                 overlay={annotationOverlay}
                 onForwardKey={handleKeyAction}
@@ -817,6 +818,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                     libraries={deck.libraries}
                     customResources={deck.customResources}
                     sharedCss={deck.sharedCss}
+                    sharedAssets={deck.sharedAssets}
                     aspectRatio={deck.aspectRatio}
                     isThumbnail
                   />
@@ -914,6 +916,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
               libraries={deck.libraries}
               customResources={deck.customResources}
               sharedCss={deck.sharedCss}
+              sharedAssets={deck.sharedAssets}
               aspectRatio={deck.aspectRatio}
               overlay={annotationOverlay}
               onForwardKey={handleKeyAction}
@@ -1443,6 +1446,7 @@ export const PresentationMode: React.FC<PresentationModeProps> = ({
                       libraries={deck.libraries}
                       customResources={deck.customResources}
                       sharedCss={deck.sharedCss}
+                      sharedAssets={deck.sharedAssets}
                       aspectRatio={deck.aspectRatio}
                       isThumbnail
                     />

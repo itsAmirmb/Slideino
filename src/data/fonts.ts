@@ -203,7 +203,11 @@ export function buildAutoGoogleFontsLink(
   let ffMatch: RegExpExecArray | null;
   while ((ffMatch = ffRegex.exec(fontFaceSource)) !== null) {
     const clean = ffMatch[1].trim().toLowerCase();
-    if (clean) embeddedFonts.add(clean);
+    if (clean) {
+      embeddedFonts.add(clean);
+      const base = clean.replace(/\s+variable$/i, '').trim();
+      if (base) embeddedFonts.add(base);
+    }
   }
 
   // Also skip families already explicitly requested via a Google Fonts <link> in standalone HTML

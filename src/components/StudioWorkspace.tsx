@@ -845,6 +845,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                             libraries={deck.libraries}
                             customResources={deck.customResources}
                             sharedCss={deck.sharedCss}
+                            sharedAssets={deck.sharedAssets}
                             aspectRatio={deck.aspectRatio}
                             isThumbnail
                           />
@@ -1197,6 +1198,7 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
                     libraries={deck.libraries}
                     customResources={deck.customResources}
                     sharedCss={deck.sharedCss}
+                    sharedAssets={deck.sharedAssets}
                     aspectRatio={deck.aspectRatio}
                     editMode={editMode}
                     zoom={canvasZoom}

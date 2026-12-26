@@ -19,6 +19,19 @@ export function isValidHttpsUrl(raw: string): boolean {
   }
 }
 
+function sanitizeSharedAssets(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof k === 'string' && k.length > 0 && typeof v === 'string') {
+      out[k] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 export function loadDecks(): Deck[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.DECKS);
@@ -38,6 +51,7 @@ export function loadDecks(): Deck[] {
       libraries: { ...DEFAULT_LIBRARIES, ...(d.libraries || {}) },
       customResources: Array.isArray(d.customResources) ? d.customResources : [],
       sharedCss: typeof d.sharedCss === 'string' ? d.sharedCss : undefined,
+      sharedAssets: sanitizeSharedAssets(d.sharedAssets),
       snapshots: Array.isArray(d.snapshots) ? d.snapshots : [],
       slides: Array.isArray(d.slides) && d.slides.length > 0 ? d.slides : createStarterDeck().slides.slice(0, 1),
     }));
@@ -192,6 +206,7 @@ export function validateImportedDeckJson(raw: string): Deck | null {
       libraries: { ...DEFAULT_LIBRARIES, ...(obj.libraries || {}) },
       customResources: validResources,
       sharedCss: typeof obj.sharedCss === 'string' ? obj.sharedCss : undefined,
+      sharedAssets: sanitizeSharedAssets(obj.sharedAssets),
       slides: validSlides,
       snapshots: [],
       updatedAt: new Date().toISOString(),

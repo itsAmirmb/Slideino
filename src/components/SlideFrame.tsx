@@ -39,6 +39,7 @@ interface SlideFrameProps {
   libraries: LibraryConfig;
   customResources: CustomResource[];
   sharedCss?: string;
+  sharedAssets?: Record<string, string>;
   aspectRatio: AspectRatio;
   isThumbnail?: boolean;
   editMode?: boolean;
@@ -121,12 +122,16 @@ function hashText(input: string): string {
   return `${input.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
-function resolveSlideBackdrop(slide: Slide, themeBg: string): string {
+function resolveSlideBackdrop(
+  slide: Slide,
+  themeBg: string,
+  sharedAssets?: Record<string, string>
+): string {
   if (slide.backgroundOverride?.trim()) return slide.backgroundOverride.trim();
   const isStandalone =
     Boolean(slide.standalone) || /<!doctype\s+html|<html[\s>]/i.test(slide.html || '');
   if (isStandalone) {
-    return detectStandaloneBackdrop(slide.html, slide.css) || themeBg;
+    return detectStandaloneBackdrop(slide.html, slide.css, sharedAssets) || themeBg;
   }
   return themeBg;
 }
@@ -168,6 +173,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       libraries,
       customResources,
       sharedCss,
+      sharedAssets,
       aspectRatio,
       isThumbnail = false,
       editMode = false,
@@ -236,8 +242,15 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
     const staticAutoH = staticAutoDims?.height ?? 0;
 
     const slideBackdrop = useMemo(
-      () => resolveSlideBackdrop(slide, theme.tokens.bg),
-      [slide.backgroundOverride, slide.standalone, slide.html, slide.css, theme.tokens.bg]
+      () => resolveSlideBackdrop(slide, theme.tokens.bg, sharedAssets),
+      [
+        slide.backgroundOverride,
+        slide.standalone,
+        slide.html,
+        slide.css,
+        theme.tokens.bg,
+        sharedAssets,
+      ]
     );
 
     const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
@@ -255,6 +268,12 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
 
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
+    const sharedAssetsKey = useMemo(() => {
+      if (!sharedAssets) return '';
+      const keys = Object.keys(sharedAssets).sort();
+      return keys.map((k) => `${k}:${sharedAssets[k].length}`).join(',');
+    }, [sharedAssets]);
+
     // Deterministic environment key shared across current & preloaded slides
     const envKey = useMemo(
       () =>
@@ -265,11 +284,21 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
           libraries,
           customResources,
           sharedCss: hashText(sharedCss || ''),
+          sharedAssets: sharedAssetsKey,
           editMode: Boolean(editMode),
           isAuto,
           prefersReducedMotion,
         }),
-      [theme, libraries, customResources, sharedCss, editMode, isAuto, prefersReducedMotion]
+      [
+        theme,
+        libraries,
+        customResources,
+        sharedCss,
+        sharedAssetsKey,
+        editMode,
+        isAuto,
+        prefersReducedMotion,
+      ]
     );
 
     const currentDocKey = useMemo(
@@ -283,6 +312,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       libraries,
       customResources,
       sharedCss,
+      sharedAssets,
       origin,
       editMode: Boolean(editMode),
       isAuto,
@@ -297,6 +327,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       libraries,
       customResources,
       sharedCss,
+      sharedAssets,
       origin,
       editMode: Boolean(editMode),
       isAuto,
@@ -566,6 +597,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
           libraries: env.libraries,
           customResources: env.customResources,
           sharedCss: env.sharedCss,
+          sharedAssets: env.sharedAssets,
           instanceId: slotInstanceId,
           origin: env.origin,
           isThumbnail: false,
@@ -586,7 +618,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
           slideId: targetSlide.id,
           title: targetSlide.title,
           transition: targetSlide.transition,
-          backdrop: resolveSlideBackdrop(targetSlide, env.theme.tokens.bg),
+          backdrop: resolveSlideBackdrop(targetSlide, env.theme.tokens.bg, env.sharedAssets),
           ready: false,
           staticDims,
           measuredDims: null,
@@ -931,6 +963,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
         libraries,
         customResources,
         sharedCss,
+        sharedAssets,
         instanceId: singleInstanceId,
         origin,
         isThumbnail: true,
@@ -947,6 +980,7 @@ const SlideFrameInner = forwardRef<SlideFrameHandle, SlideFrameProps>(
       libraries,
       customResources,
       sharedCss,
+      sharedAssets,
       singleInstanceId,
       origin,
       isAuto,

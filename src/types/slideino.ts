@@ -87,6 +87,7 @@ export interface DeckSnapshot {
   themeId: string;
   libraries: LibraryConfig;
   sharedCss?: string;
+  sharedAssets?: Record<string, string>;
 }
 
 export interface Deck {
@@ -99,6 +100,7 @@ export interface Deck {
   libraries: LibraryConfig;
   customResources: CustomResource[];
   sharedCss?: string;
+  sharedAssets?: Record<string, string>;
   slides: Slide[];
   snapshots: DeckSnapshot[];
   updatedAt: string;
